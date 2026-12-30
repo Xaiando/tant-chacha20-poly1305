@@ -1,0 +1,9 @@
+Export: tant_091_chacha20_poly1305_11roots.ndjson (3035134 B, sha256=64527afbbe346ce0f047329e965db8213b97d0357f2339d591935dbb33c0772a, roots=11)
+Axioms: ZERO-AXIOM [] = 11/11, propext=0, Classical.choice=0, Quot.sound=0, sorryAx=0
+NanodaConfig: permitted_axioms=[] (LITERALLY EMPTY ARRAY, unpermitted_axiom_hard_error=true)
+nanoda_bin(permitted_axioms=[]): rc=0 elapsed=2.81s | 
+leanchecker: rc=0 elapsed=1.13s | Lean default kernel accepts the solution
+leanchecker-paranoid: rc=0 elapsed=1.69s | Lean default kernel accepts the solution
+lean4lean: rc=0 elapsed=2.50s | checked 454 declarations
+con-ron: rc=0 elapsed=0.44s | con-ron: accepted 454 declarations (--verified)
+con-leche: rc=0 elapsed=0.59s | con-leche.exe : con-leche: stats: phases: parse 0.0s (index 0.0s), check 0.5s | At D:\Aegis\build\tant-091-chacha20-poly1305\run_checkers_091.ps1:148 char:13 | +     $cout = & $c.exe @($c.args) 2>&1 | +             ~~~~~~~~~~~~~~~~~~~~~~~~ |     + CategoryInfo          : NotSpecified: (con-leche: stat...0s), check 0.5s:String) [], RemoteException |     + FullyQualifiedErrorId : NativeCommandError |   | con-leche: stats: check pool: 0.540s wall, 12 workers, 460 records, busy 2.508s (38.6%); tail 0.515s after the last  | start, 12 busy then, 2.220s worker-time in it (35.8%) | con-leche: accepted 454 declarations (--verified)

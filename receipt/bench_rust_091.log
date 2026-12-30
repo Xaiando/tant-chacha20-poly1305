@@ -1,0 +1,8 @@
+=== Safe Rust Baseline (rustc -C opt-level=3 -C target-cpu=native, u128 Radix-2^64 Poly1305) ===
+Payload  |    ChaCha20 |    Poly1305 |   AEAD Seal
+---------|-------------|-------------|------------
+64 B     |    0.58 GB/s |    3.25 GB/s |    0.29 GB/s
+1 KiB    |    0.64 GB/s |    4.15 GB/s |    0.51 GB/s
+16 KiB   |    0.61 GB/s |    4.28 GB/s |    0.52 GB/s
+64 KiB   |    0.62 GB/s |    4.19 GB/s |    0.54 GB/s
+1 MiB    |    0.62 GB/s |    4.21 GB/s |    0.56 GB/s
