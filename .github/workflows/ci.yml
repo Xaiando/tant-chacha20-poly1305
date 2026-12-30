@@ -28,8 +28,10 @@ jobs:
         run: |
           .\verify.ps1
       - name: Rebuild CLI cleanly from source with MSVC /W4 /WX
-        shell: cmd
+        shell: pwsh
         run: |
-          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat"
-          cl /nologo /O2 /W4 /WX /MT /Iinclude src\tant_aead_cli.c /Fe:tant_aead_cli_ci.exe
-          .\tant_aead_cli_ci.exe --lib dist\tant_chacha20_poly1305.dll --verify --tamper-demo
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $vcvars = Join-Path $vsPath "VC\Auxiliary\Build\vcvars64.bat"
+          cmd /c "`"$vcvars`" >nul && cl /nologo /O2 /W4 /WX /MT /Iinclude src\tant_aead_cli.c /Fe:tant_aead_cli_ci.exe && .\tant_aead_cli_ci.exe --lib dist\tant_chacha20_poly1305.dll --verify --tamper-demo"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

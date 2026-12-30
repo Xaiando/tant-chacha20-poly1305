@@ -210,11 +210,15 @@ static void ref_aead_seal_26(const uint8_t key[32], const uint8_t nonce[12],
 /* Oracle B: Apples-to-apples Radix-2^64 C Poly1305 for benchmark parity (L1) */
 typedef struct { uint64_t r0, r1, s1, h0, h1, h2, pad0, pad1; } RefPoly64;
 
+#if defined(__SIZEOF_INT128__)
+__extension__ typedef unsigned __int128 tant_u128;
+#endif
+
 static void mul64x64(uint64_t a, uint64_t b, uint64_t* lo, uint64_t* hi) {
 #if defined(_MSC_VER) && defined(_M_X64)
   *lo = _umul128(a, b, hi);
 #elif defined(__SIZEOF_INT128__)
-  __extension__ unsigned __int128 p = ((__extension__ unsigned __int128)a) * b;
+  tant_u128 p = (tant_u128)a * (tant_u128)b;
   *lo = (uint64_t)p;
   *hi = (uint64_t)(p >> 64);
 #else
