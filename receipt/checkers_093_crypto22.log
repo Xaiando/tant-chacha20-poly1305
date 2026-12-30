@@ -1,0 +1,9 @@
+Export: tant_093_chacha20_poly1305_22roots.ndjson (5427828 B, sha256=679184c8b44a21660f1e5109500f4b9ec4393c7b3b1006f8015e524645659339, roots=22)
+Axioms: ZERO-AXIOM [] = 22/22, propext=0, Classical.choice=0, Quot.sound=0, sorryAx=0
+NanodaConfig: permitted_axioms=[] (unpermitted_axiom_hard_error=true, nat_extension=true, string_extension=false)
+nanoda_bin(permitted_axioms=[]): rc=0 elapsed=4.05s | 
+leanchecker: rc=0 elapsed=2.03s | Lean default kernel accepts the solution
+leanchecker-paranoid: rc=0 elapsed=3.06s | Lean default kernel accepts the solution
+lean4lean: rc=0 elapsed=4.05s | checked 546 declarations
+con-ron: rc=0 elapsed=1.01s | con-ron: accepted 546 declarations (--verified)
+con-leche: rc=0 elapsed=1.01s | con-leche: accepted 546 declarations (--verified) | con-leche: stats: phases: parse 0.0s (index 0.0s), check 0.5s | con-leche: stats: check pool: 0.589s wall, 12 workers, 552 records, busy 3.119s (44.0%); tail 0.544s after the last start, 12 busy then, 2.579s worker-time in it (39.5%)

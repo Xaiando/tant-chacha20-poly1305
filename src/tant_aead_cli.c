@@ -439,7 +439,7 @@ static int verify_win64_unwind_for_addr(DWORD64 fnAddr, DWORD64* outCodeCount) {
   if ((verFlags & 7u) != 1u || prologSz < 16u || cntCodes < 9u) return 0;
 
   /* Simulate post-prologue stack frame and run Microsoft's RtlVirtualUnwind! */
-  uint64_t fakeStack[128];
+  uint64_t fakeStack[256];
   memset(fakeStack, 0, sizeof(fakeStack));
   const uint64_t sentRip = 0x00007FF7AABBCCDDULL;
   const uint64_t sentRbx = 0x1111111100000001ULL;
@@ -462,7 +462,7 @@ static int verify_win64_unwind_for_addr(DWORD64 fnAddr, DWORD64* outCodeCount) {
   } else {
     return 0;
   }
-  if (allocQwords + 10u >= 128u) return 0;
+  if (allocQwords + 10u >= 256u) return 0;
   /* Reverse push order on stack above RSP + frameBytes: r15, r14, r13, r12, rsi, rdi, rbp, rbx, retAddr */
   fakeStack[allocQwords + 0] = sentR15;
   fakeStack[allocQwords + 1] = sentR14;
@@ -502,7 +502,7 @@ static int verify_win64_unwind_for_addr(DWORD64 fnAddr, DWORD64* outCodeCount) {
 static int run_verify_suite(const TantCrypto* tc) {
   int fails = 0;
   printf("==============================================================================\n");
-  printf("TANT-092 AUDIT-HARDENED RFC 8439 CHACHA20-POLY1305 9-SUITE VERIFICATION\n");
+  printf("TANT-093 AUDIT-HARDENED RFC 8439 CHACHA20-POLY1305 9-SUITE VERIFICATION\n");
   printf("==============================================================================\n");
 
   /* 1. RFC 8439 Section 2.3.2 ChaCha20 Block */
@@ -775,17 +775,31 @@ static int run_verify_suite(const TantCrypto* tc) {
     if (tc->seal(NULL, aeadNonce, NULL, 0u, NULL, 0u, NULL, tag) != TANT_ERR_NULL_POINTER) sFails++;
     if (tc->open(aeadKey, aeadNonce, aeadAad, 12u, NULL, 16u, tag, buf) != TANT_ERR_NULL_POINTER) sFails++;
 
-    /* M2: Partial & metadata overlaps rejected with rc = 4; exact in-place & pt_out==tag allowed */
+    /* M2 + R1 + R2 + R3: ALL partial & metadata overlaps rejected with rc = 4; exact in-place & pt_out==tag allowed */
     if (tc->cxor(aeadKey, 1u, aeadNonce, buf, buf + 1, 64u) != TANT_ERR_OVERLAP) sFails++;
     if (tc->cxor(aeadKey, 1u, aeadNonce, buf, buf + 64, 128u) != TANT_ERR_OVERLAP) sFails++;
     if (tc->cxor(aeadKey, 1u, aeadNonce, buf + 1, buf, 1024u) != TANT_ERR_OVERLAP) sFails++;
     if (tc->cxor(aeadKey, 1u, aeadNonce, buf, buf + 256, 1024u) != TANT_ERR_OVERLAP) sFails++;
+    /* R1: tant_chacha20_xor dst overlapping key32 or nonce12 */
+    if (tc->cxor(buf, 1u, aeadNonce, buf + 256, buf, 128u) != TANT_ERR_OVERLAP) sFails++;
+    if (tc->cxor(buf, 1u, aeadNonce, buf + 256, buf, 1088u) != TANT_ERR_OVERLAP) sFails++;
+    if (tc->cxor(aeadKey, 1u, buf, buf + 256, buf, 1088u) != TANT_ERR_OVERLAP) sFails++;
+    if (tc->cxor(buf + 16, 1u, aeadNonce, buf + 256, buf, 32u) != TANT_ERR_OVERLAP) sFails++;
+    /* M2: tant_aead_seal ct overlaps */
     if (tc->seal(aeadKey, aeadNonce, buf, 16u, buf + 64, 64u, buf, tag) != TANT_ERR_OVERLAP) sFails++; /* ct == aad */
     if (tc->seal(buf, aeadNonce, aeadAad, 12u, buf + 64, 1088u, buf, tag) != TANT_ERR_OVERLAP) sFails++; /* ct == key */
     if (tc->seal(aeadKey, aeadNonce, aeadAad, 12u, buf, 128u, buf + 1, tag) != TANT_ERR_OVERLAP) sFails++; /* partial pt/ct */
+    /* R2: tant_aead_seal tag16 overlapping key32, nonce12, aad, or pt */
+    if (tc->seal(buf, aeadNonce, aeadAad, 12u, buf + 64, 114u, buf + 256, buf) != TANT_ERR_OVERLAP) sFails++; /* tag == key */
+    if (tc->seal(aeadKey, buf, aeadAad, 12u, buf + 64, 114u, buf + 256, buf) != TANT_ERR_OVERLAP) sFails++; /* tag == nonce */
+    if (tc->seal(aeadKey, aeadNonce, buf, 12u, buf + 64, 114u, buf + 256, buf) != TANT_ERR_OVERLAP) sFails++; /* tag == aad */
+    if (tc->seal(aeadKey, aeadNonce, aeadAad, 12u, buf, 114u, buf + 256, buf) != TANT_ERR_OVERLAP) sFails++; /* tag == pt */
+    /* M2 + R3: tant_aead_open overlaps (including partial pt_out vs expected_tag16) */
     if (tc->open(aeadKey, aeadNonce, buf, 16u, buf + 64, 64u, tag, buf) != TANT_ERR_OVERLAP) sFails++; /* ptOut == aad */
     if (tc->open(aeadKey, aeadNonce, aeadAad, 12u, buf, 128u, tag, buf + 1) != TANT_ERR_OVERLAP) sFails++; /* partial ct/ptOut */
-    /* pt_out == expected_tag16 must succeed! */
+    if (tc->open(aeadKey, aeadNonce, aeadAad, 12u, buf + 256, 32u, buf, buf + 1) != TANT_ERR_OVERLAP) sFails++; /* partial ptOut/tag */
+    if (tc->open(aeadKey, aeadNonce, aeadAad, 12u, buf + 256, 32u, buf + 1, buf) != TANT_ERR_OVERLAP) sFails++; /* partial tag/ptOut */
+    /* Exact pt_out == expected_tag16 must STILL succeed! */
     {
       uint8_t pt16[16], ct16[16], tagOver[16];
       for (size_t i = 0; i < 16; i++) pt16[i] = (uint8_t)(0x40u + i);
@@ -870,7 +884,7 @@ static volatile uint8_t g_bench_sink = 0;
 
 static int run_benchmark(const TantCrypto* tc) {
   printf("\n==============================================================================\n");
-  printf("TANT-092 THROUGHPUT BENCHMARK (Lean Native Library vs C99 Radix-2^64 Reference)\n");
+  printf("TANT-093 THROUGHPUT BENCHMARK (Lean Native Library vs C99 Radix-2^64 Reference)\n");
   printf("==============================================================================\n");
   const size_t sizes[] = {64, 1024, 16384, 65536, 1048576};
   const char*  names[] = {"64 B", "1 KiB", "16 KiB", "64 KiB", "1 MiB"};

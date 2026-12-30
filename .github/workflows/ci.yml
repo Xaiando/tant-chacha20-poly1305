@@ -1,4 +1,4 @@
-name: Verify Native Crypto Artifacts (Windows + Linux)
+name: Verify Native Crypto Artifacts & Zero-Axiom Proofs (Windows + Linux)
 
 on:
   push:
@@ -11,10 +11,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Verify SHA256SUMS, ELF64 W^X + BIND_NOW, strict GCC -Werror build, and live .so 9-suite audit
+      - name: Verify SHA256SUMS, ELF64 W^X + CET (PT_GNU_PROPERTY IBT/SHSTK) + BIND_NOW, strict GCC -Werror build, and live .so 9-suite audit
         run: |
-          readelf -W -l -d dist/tant_chacha20_poly1305.so
+          readelf -W -l -n -d dist/tant_chacha20_poly1305.so
           readelf -W -l dist/tant_chacha20_poly1305.so | grep -q "GNU_STACK.*RW "
+          readelf -W -l dist/tant_chacha20_poly1305.so | grep -q "GNU_PROPERTY"
+          readelf -W -n dist/tant_chacha20_poly1305.so | grep -q "IBT, SHSTK"
           readelf -W -d dist/tant_chacha20_poly1305.so | grep -q "BIND_NOW"
           ! readelf -W -l dist/tant_chacha20_poly1305.so | grep -q "RWE"
           bash ./verify.sh
@@ -23,7 +25,7 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Verify SHA256SUMS and live Win64 DLL 9-suite audit (including RtlVirtualUnwind + ZMM==0)
+      - name: Verify SHA256SUMS and live Win64 DLL 9-suite audit (including RtlVirtualUnwind + ZMM==0 + R1-R3)
         shell: pwsh
         run: |
           .\verify.ps1
@@ -35,3 +37,79 @@ jobs:
           $vcvars = Join-Path $vsPath "VC\Auxiliary\Build\vcvars64.bat"
           cmd /c "`"$vcvars`" >nul && cl /nologo /O2 /W4 /WX /MT /Iinclude src\tant_aead_cli.c /Fe:tant_aead_cli_ci.exe && .\tant_aead_cli_ci.exe --lib dist\tant_chacha20_poly1305.dll --verify --tamper-demo"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+  verify-proofs:
+    runs-on: ubuntu-latest
+    env:
+      CON_RON_COMMIT: "20a52eab22c5addb379ae7371a95243bcca929c3"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Audit 22-root NDJSON for zero axioms, zero quot/opaque, and zero string literals
+        run: |
+          python3 - <<'PY'
+          import json
+          path = "receipt/tant_093_chacha20_poly1305_22roots.ndjson"
+          expected_roots = {
+              "chacha20_xor_involution",
+              "ct_tag_eq_sound",
+              "aead_seal_open_roundtrip",
+              "aead_open_tamper_fail_closed",
+              "poly1305_mod_p_fold_exact",
+              "rfc8439_quarter_round_exact",
+              "rfc8439_chacha20_block_exact",
+              "rfc8439_poly1305_vector_exact",
+              "rfc8439_aead_seal_open_exact",
+              "byte8_nat_roundtrip_all_256",
+              "byte8_xor_bridge_universal",
+              "poly1305_radix64_limb_bounds_exact",
+              "ifma_paired_octets_exact",
+              "ifma_final_weights_exact",
+              "ifma_carry44_exact",
+              "ifma_carry42_exact",
+              "ifma_operands_fit_exact",
+              "ifma_bounded_product",
+              "ifma_carry_budget_exact",
+              "crypto_ct_airlock_sound",
+              "crypto_ct_airlock_rejects_hw_div",
+              "crypto_allowlist_rejects_unlisted_and_nonvol",
+          }
+          forbidden_keys = {"axiom", "quot", "opaque", "strVal"}
+          names = {}
+          found_roots = set()
+          total_lines = 0
+          with open(path, "r", encoding="utf-8") as f:
+              for line in f:
+                  line = line.strip()
+                  if not line:
+                      continue
+                  total_lines += 1
+                  obj = json.loads(line)
+                  for k in forbidden_keys:
+                      assert k not in obj, f"Forbidden NDJSON key {k!r} found at line {total_lines}"
+                  if "in" in obj and "str" in obj:
+                      names[obj["in"]] = obj["str"]["str"]
+                      if obj["str"]["str"] in expected_roots:
+                          found_roots.add(obj["str"]["str"])
+          missing = expected_roots - found_roots
+          assert not missing, f"Missing expected roots in NDJSON: {sorted(missing)}"
+          print(f"NDJSON structural audit PASS: {total_lines} lines, 22/22 roots present, 0 axiom/quot/opaque/strVal")
+          PY
+      - name: Cache upstream leanprover/con-ron binary
+        id: cache-conron
+        uses: actions/cache@v4
+        with:
+          path: ~/.local/bin/con-ron
+          key: con-ron-${{ runner.os }}-${{ env.CON_RON_COMMIT }}
+      - name: Build leanprover/con-ron from upstream source (if cache miss)
+        if: steps.cache-conron.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p ~/.local/bin
+          git clone https://github.com/leanprover/con-ron.git /tmp/con-ron
+          cd /tmp/con-ron
+          git checkout "${CON_RON_COMMIT}"
+          cargo build --release -p con-ron
+          cp target/release/con-ron ~/.local/bin/con-ron
+          chmod +x ~/.local/bin/con-ron
+      - name: Replay 22/22 zero-axiom proof export with con-ron --verified
+        run: |
+          ~/.local/bin/con-ron --verified receipt/tant_093_chacha20_poly1305_22roots.ndjson

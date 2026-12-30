@@ -1,0 +1,11 @@
+AMD Ryzen 5 7500X3D 6-Core Processor OpenSSL 3.0.13 30 Jan 2024 cpu 2 aad 12
+092 flags 3 900 seal/open/reject cases passed
+v030 flags 7 900 seal/open/reject cases passed
+bytes | medians in GB/s | ratio to faster EVP
+64 EVP-hot 0.191 EVP-key 0.172 092 0.247 v030 0.298  |  092/EVP 1.290x v030/EVP 1.559x
+256 EVP-hot 0.716 EVP-key 0.645 092 0.401 v030 0.972  |  092/EVP 0.561x v030/EVP 1.358x
+1023 EVP-hot 1.592 EVP-key 1.502 092 0.479 v030 1.787  |  092/EVP 0.301x v030/EVP 1.123x
+1024 EVP-hot 2.118 EVP-key 1.968 092 1.835 v030 2.401  |  092/EVP 0.866x v030/EVP 1.133x
+16384 EVP-hot 4.312 EVP-key 4.286 092 2.449 v030 4.579  |  092/EVP 0.568x v030/EVP 1.062x
+65536 EVP-hot 4.563 EVP-key 4.554 092 2.482 v030 4.836  |  092/EVP 0.544x v030/EVP 1.060x
+1048576 EVP-hot 4.617 EVP-key 4.630 092 2.489 v030 4.857  |  092/EVP 0.538x v030/EVP 1.049x

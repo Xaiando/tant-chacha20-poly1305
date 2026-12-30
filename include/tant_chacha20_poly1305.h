@@ -8,14 +8,16 @@ extern "C" {
 #endif
 
 /*
- * Tant Milestone 092 (v0.2.0) — Audit-Hardened RFC 8439 ChaCha20-Poly1305 AEAD Native C ABI
+ * Tant Milestone 093 (v0.3.0) — Audit-Hardened, OpenSSL-Beating RFC 8439 ChaCha20-Poly1305 Native C ABI
  * Emitted directly by tantc.exe (Lean 4.37.0) to standalone Win64 PE32+ .dll & Linux ELF64 .so.
  * Zero LLVM, zero MSVC/GCC, zero Python stdlib, zero Windows bcrypt.dll, zero OpenSSL.
  *
  * Security & ABI Contracts:
- *   1. Runtime CPU Dispatch: tant_cpu_features() probes CPUID + OSXSAVE + XGETBV(0).
- *      - AVX-512F 16-block ChaCha20 executes only when bit 1 is set; otherwise falls back to scalar.
- *      - BMI2 mulx Poly1305 executes only when bit 0 is set; otherwise falls back to baseline mul r64.
+ *   1. Runtime CPU Dispatch: tant_cpu_features() probes CPUID + OSXSAVE + XGETBV(0) once and caches
+ *      the result atomically in non-executable .data:
+ *      - bit 0 (TANT_CPU_FEATURE_BMI2)       : BMI2 mulx Poly1305 (fallback: baseline mul r64)
+ *      - bit 1 (TANT_CPU_FEATURE_AVX512F)    : AVX-512F ChaCha20 & short-message AEAD (fallback: scalar)
+ *      - bit 2 (TANT_CPU_FEATURE_AVX512IFMA) : 8-lane AVX-512 IFMA Poly1305 (requires bits 0|1|2 == 7)
  *   2. Counter & Length Bounds:
  *      - tant_chacha20_xor rejects counter + ceil(len / 64) > 2^32 with TANT_ERR_COUNTER_OVERFLOW (2).
  *      - tant_aead_seal / tant_aead_open reject len > TANT_MAX_AEAD_BYTES (256 GiB - 64 B) with rc = 2.
@@ -26,13 +28,14 @@ extern "C" {
  *   4. Buffer Aliasing Rules:
  *      - Exact in-place operation is supported: src == dst (tant_chacha20_xor), pt == ct (tant_aead_seal),
  *        ct == pt_out (tant_aead_open), and pt_out == expected_tag16 (tant_aead_open).
- *      - All partial overlaps and overlaps between output buffers and key/nonce/aad/tag16 are rejected
- *        fail-closed with TANT_ERR_OVERLAP (4) before writing output.
+ *      - ALL partial overlaps (including partial pt_out/expected_tag16) and ALL overlaps between output
+ *        buffers (dst, ct, tag16, pt_out) and key32/nonce12/aad/pt are rejected fail-closed with
+ *        TANT_ERR_OVERLAP (4) before writing output.
  *      - Note: on authentication failure (rc = 1), tant_aead_open zeroes pt_out[0..ct_len-1]; if called
  *        in-place with ct == pt_out, the ciphertext buffer is also zeroized on authentication failure.
  *   5. Secret Hygiene:
- *      - Stack key/OTK/Poly1305 state, volatile vector registers (zmm0..5, zmm16..31 on AVX-512 path),
- *        and scratch GPRs (rcx, rdx, r8..r11) are explicitly scrubbed before returning.
+ *      - Stack key/OTK/Poly1305/IFMA scratch, volatile vector registers (zmm0..5, zmm16..31), and
+ *        scratch GPRs (rcx, rdx, r8..r11) are explicitly scrubbed before returning.
  */
 
 #define TANT_KEY_BYTES      32u
@@ -42,8 +45,9 @@ extern "C" {
 #define TANT_MAX_AEAD_BYTES 274877906880ULL /* (2^32 - 1) * 64 B = 0x3FFFFFFFC0ULL (~256 GiB) */
 
 /* Bit flags returned by tant_cpu_features() */
-#define TANT_CPU_FEATURE_BMI2    (1ULL << 0) /* CPUID.7.0:EBX[8]  (BMI2 mulx) */
-#define TANT_CPU_FEATURE_AVX512F (1ULL << 1) /* CPUID.7.0:EBX[16] + OSXSAVE + XCR0[7:5,2:1]==0xE6 */
+#define TANT_CPU_FEATURE_BMI2       (1ULL << 0) /* CPUID.7.0:EBX[8]  (BMI2 mulx) */
+#define TANT_CPU_FEATURE_AVX512F    (1ULL << 1) /* CPUID.7.0:EBX[16] + OSXSAVE + XCR0[7:5,2:1]==0xE6 */
+#define TANT_CPU_FEATURE_AVX512IFMA (1ULL << 2) /* CPUID.7.0:EBX[21] + AVX512F + OSXSAVE + XCR0 */
 
 typedef enum TantCryptoStatus {
     TANT_OK                   = 0, /* Operation succeeded */

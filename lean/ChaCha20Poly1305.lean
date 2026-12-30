@@ -859,6 +859,115 @@ def checkByte8RoundtripRange : Nat → Bool
 set_option maxRecDepth 4096 in
 theorem byte8_nat_roundtrip_all_256 : checkByte8RoundtripRange 256 = true := rfl
 
+/-! ### Universal 65,536-Pair `Byte8 × Byte8` XOR Bridge (Zero-Axiom, Closes F1!) -/
+
+private def nib4Nat (b0 b1 b2 b3 : Bit) : Nat :=
+  bitToNat b0 + bitToNat b1 * 2 + bitToNat b2 * 4 + bitToNat b3 * 8
+
+private theorem nib4_mod16 (a0 a1 a2 a3 b0 b1 b2 b3 : Bit) :
+    (nib4Nat a0 a1 a2 a3 + 16 * nib4Nat b0 b1 b2 b3) % 16 = nib4Nat a0 a1 a2 a3 := by
+  cases a0 <;> cases a1 <;> cases a2 <;> cases a3 <;>
+  cases b0 <;> cases b1 <;> cases b2 <;> cases b3 <;> rfl
+
+private theorem nib4_div16_mod16 (a0 a1 a2 a3 b0 b1 b2 b3 : Bit) :
+    ((nib4Nat a0 a1 a2 a3 + 16 * nib4Nat b0 b1 b2 b3) / 16) % 16 = nib4Nat b0 b1 b2 b3 := by
+  cases a0 <;> cases a1 <;> cases a2 <;> cases a3 <;>
+  cases b0 <;> cases b1 <;> cases b2 <;> cases b3 <;> rfl
+
+private theorem nib4_xor4_exact (a0 a1 a2 a3 b0 b1 b2 b3 : Bit) :
+    nib4Nat (bitXor a0 b0) (bitXor a1 b1) (bitXor a2 b2) (bitXor a3 b3) =
+    xor4 (nib4Nat a0 a1 a2 a3) (nib4Nat b0 b1 b2 b3) := by
+  cases a0 <;> cases a1 <;> cases a2 <;> cases a3 <;>
+  cases b0 <;> cases b1 <;> cases b2 <;> cases b3 <;> rfl
+
+private theorem byte8ToNat_split (x : Byte8) :
+    byte8ToNat x = nib4Nat x.b0 x.b1 x.b2 x.b3 + 16 * nib4Nat x.b4 x.b5 x.b6 x.b7 := by
+  cases x with | mk b0 b1 b2 b3 b4 b5 b6 b7 =>
+  cases b0 <;> cases b1 <;> cases b2 <;> cases b3 <;>
+  cases b4 <;> cases b5 <;> cases b6 <;> cases b7 <;> rfl
+
+/-- NEW ROOT (093, literal `[]` ZERO axioms): Universal `Byte8 × Byte8` XOR bridge covering all
+    65,536 byte pairs (`∀ a b : Byte8, byte8ToNat (byte8Xor a b) = xor8 (byte8ToNat a) (byte8ToNat b)`). -/
+theorem byte8_xor_bridge_universal (a b : Byte8) :
+    byte8ToNat (byte8Xor a b) = xor8 (byte8ToNat a) (byte8ToNat b) := by
+  rw [byte8ToNat_split (byte8Xor a b), byte8ToNat_split a, byte8ToNat_split b]
+  dsimp only [byte8Xor, xor8]
+  rw [nib4_mod16 a.b0 a.b1 a.b2 a.b3 a.b4 a.b5 a.b6 a.b7,
+      nib4_mod16 b.b0 b.b1 b.b2 b.b3 b.b4 b.b5 b.b6 b.b7,
+      nib4_div16_mod16 a.b0 a.b1 a.b2 a.b3 a.b4 a.b5 a.b6 a.b7,
+      nib4_div16_mod16 b.b0 b.b1 b.b2 b.b3 b.b4 b.b5 b.b6 b.b7,
+      nib4_xor4_exact a.b0 a.b1 a.b2 a.b3 b.b0 b.b1 b.b2 b.b3,
+      nib4_xor4_exact a.b4 a.b5 a.b6 a.b7 b.b4 b.b5 b.b6 b.b7]
+
+/-! ### 8-Lane AVX-512 IFMA Poly1305 Grouping, Lane-Order, Carry & Budget Facts (093, Zero-Axiom!) -/
+
+private theorem ifma_mul_assoc (x y z : Nat) : (x * y) * z = x * (y * z) := by
+  induction z with
+  | zero => rfl
+  | succ z ih => rw [Nat.mul_succ, Nat.mul_succ, Nat.mul_add, ih]
+
+private theorem ifma_pow_advance (r n : Nat) : r ^ 8 * r ^ n = r ^ (8 + n) := by
+  induction n with
+  | zero => exact Nat.mul_one _
+  | succ n ih =>
+    rw [Nat.pow_succ r n, ← ifma_mul_assoc, ih]
+    exact (Nat.pow_succ r (8 + n)).symm
+
+/-- NEW ROOT (093, literal `[]` ZERO axioms): Paired 8-block Poly1305 octet fusion identity
+    `((h + m) * r^8 + n) * r^8 = (h + m) * r^16 + n * r^8`. -/
+theorem ifma_paired_octets_exact (h m n r : Nat) :
+    ((h + m) * r ^ 8 + n) * r ^ 8 = (h + m) * r ^ 16 + n * r ^ 8 := by
+  rw [Nat.mul_comm (_ + n), Nat.mul_add, Nat.mul_comm (r ^ 8) n,
+      Nat.mul_comm (r ^ 8) ((_ + m) * _), ifma_mul_assoc (h + m), ifma_pow_advance]
+
+def ifmaLaneOrder : List Nat := [0, 4, 1, 5, 2, 6, 3, 7]
+def ifmaStoredAt  : List Nat := [7, 5, 3, 1, 6, 4, 2, 0]
+def ifmaEntry : List Nat → Nat → Nat
+  | [], _ => 8
+  | x :: _, 0 => x
+  | _ :: xs, n + 1 => ifmaEntry xs n
+
+/-- NEW ROOT (093, literal `[]` ZERO axioms): Final-octet `VPUNPCK` lane permutation assigns
+    powers `[8, 4, 7, 3, 6, 2, 5, 1]` and matches `storedAt` order `[1, 2, 3, 4, 5, 6, 7, 8]`. -/
+theorem ifma_final_weights_exact :
+    ifmaLaneOrder.map (fun i => 8 - i) = [8, 4, 7, 3, 6, 2, 5, 1] ∧
+    ifmaStoredAt.map (fun lane => 8 - ifmaEntry ifmaLaneOrder lane) = [1, 2, 3, 4, 5, 6, 7, 8] :=
+  And.intro rfl rfl
+
+/-- NEW ROOT (093, literal `[]` ZERO axioms): 44-bit IFMA column carry identity (`2^52 = 2^44 * 2^8`). -/
+theorem ifma_carry44_exact (lowPart carry hi : Nat) :
+    (lowPart + 2 ^ 44 * carry) + 2 ^ 52 * hi = lowPart + 2 ^ 44 * (carry + 2 ^ 8 * hi) := by
+  rw [Nat.mul_add, ← Nat.add_assoc, ← ifma_mul_assoc]
+
+/-- NEW ROOT (093, literal `[]` ZERO axioms): 42-bit top IFMA column carry identity (`2^52 = 2^42 * 2^10`). -/
+theorem ifma_carry42_exact (lowPart carry hi : Nat) :
+    (lowPart + 2 ^ 42 * carry) + 2 ^ 52 * hi = lowPart + 2 ^ 42 * (carry + 2 ^ 10 * hi) := by
+  rw [Nat.mul_add, ← Nat.add_assoc, ← ifma_mul_assoc]
+
+/-- NEW ROOT (093, literal `[]` ZERO axioms): 52-bit IFMA operand upper-bound verification. -/
+theorem ifma_operands_fit_exact :
+    2 ^ 44 + 2 ^ 16 + (2 ^ 44 - 1) < 2 ^ 46 ∧
+    20 * (2 ^ 44 - 1) < 2 ^ 49 ∧ 2 ^ 49 < 2 ^ 52 := by decide
+
+/-- NEW ROOT (093, literal `[]` ZERO axioms): Universal IFMA product bound (`x <= 2^46 ∧ y <= 2^49 -> x*y <= 2^95`). -/
+theorem ifma_bounded_product (x y : Nat) (a : x ≤ 2 ^ 46) (b : y ≤ 2 ^ 49) :
+    x * y ≤ 2 ^ 95 :=
+  Nat.mul_le_mul (n₂ := 2 ^ 46) (m₂ := 2 ^ 49) a b
+
+def ifmaMaxLow  : Nat := 6 * (2 ^ 52 - 1)
+def ifmaMaxHigh : Nat := 6 * (2 ^ 95 / 2 ^ 52)
+def ifmaCol1    : Nat := ifmaMaxLow + ifmaMaxHigh * 2 ^ 8 + ifmaMaxLow / 2 ^ 44
+def ifmaCol2    : Nat := ifmaMaxLow + ifmaMaxHigh * 2 ^ 8 + ifmaCol1 / 2 ^ 44
+def ifmaTop     : Nat := ifmaMaxHigh * 2 ^ 10 + ifmaCol2 / 2 ^ 42
+def ifmaFolded  : Nat := (2 ^ 44 - 1) + 5 * ifmaTop
+
+/-- NEW ROOT (093, literal `[]` ZERO axioms): 64-bit carry-chain non-overflow and lane-sum budget
+    for the 8-lane 44/44/42-bit AVX-512 IFMA Poly1305 reduction. -/
+theorem ifma_carry_budget_exact :
+    ifmaMaxLow < 2 ^ 64 ∧ ifmaMaxHigh < 2 ^ 64 ∧ ifmaCol1 < 2 ^ 64 ∧ ifmaCol2 < 2 ^ 64 ∧
+    ifmaTop < 2 ^ 64 ∧ ifmaFolded < 2 ^ 64 ∧ ifmaFolded / 2 ^ 44 < 2 ^ 16 ∧
+    8 * (2 ^ 44 + 2 ^ 16) < 2 ^ 64 := by decide
+
 /-! ## 6. Exact Worst-Case Radix-2^64 Poly1305 Limb Non-Overflow & Reduction Bounds (Zero-Axiom!) -/
 
 def polyU64Max : Nat := 18446744073709551615       -- 2^64 - 1
@@ -958,6 +1067,8 @@ def isAllowedCryptoOp (op : String) : Bool :=
   op == "SHL_IMM64" || op == "SHR_IMM64" ||
   op == "ADD32" || op == "XOR32" || op == "ROL32_IMM" ||
   op == "VZEROUPPER" || op == "VLOAD32" || op == "VSTORE32" || op == "VBROADCASTD_GPR" ||
+  op == "IFMA52LO" || op == "IFMA52HI" || op == "VADD64" || op == "VAND64" ||
+  op == "VBROADCAST" || op == "VBROADCASTD" || op == "VSHR_IMM64" || op == "VSHL_IMM64" ||
   op == "VPADDD" || op == "VPXORD" || op == "VPORD" || op == "VPROLD" ||
   op == "VPUNPCKLDQ" || op == "VPUNPCKHDQ" || op == "VPUNPCKLQDQ" || op == "VPUNPCKHQDQ" || op == "VSHUFF32X4"
 

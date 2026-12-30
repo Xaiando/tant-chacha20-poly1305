@@ -1,5 +1,5 @@
 ==============================================================================
-TANT-092 AUDIT-HARDENED RFC 8439 CHACHA20-POLY1305 9-SUITE VERIFICATION
+TANT-093 AUDIT-HARDENED RFC 8439 CHACHA20-POLY1305 9-SUITE VERIFICATION
 ==============================================================================
   [1/9] RFC 8439 Sec 2.3.2 ChaCha20 Block (64 B)        : PASS
   [2/9] RFC 8439 Sec 2.5.2 Poly1305 MAC (34 B)          : PASS (tag=a8061dc1305136c6c22b8baf0c0127a9)
@@ -8,22 +8,22 @@ TANT-092 AUDIT-HARDENED RFC 8439 CHACHA20-POLY1305 9-SUITE VERIFICATION
   [5/9] Exhaustive 1-Bit Tamper Suite (114 B Scalar)    : PASS (1488/1488 rejected & zeroized)
   [6/9] Poly1305 All-0xFF Carry-Overflow Stress (11 len): PASS
   [7/9] AVX-512 (0/1024/1088/2048/2500 B) Tamper+Canary : PASS (9/9 cases)
-  [8/9] Safety Contracts (CPUID=3, Ovf/NULL/Overlap)    : PASS
+  [8/9] Safety Contracts (CPUID=7, Ovf/NULL/Overlap)    : PASS
   [9/9] ABI Unwind & Register Hygiene Audit             : PASS (Win64 RtlVirtualUnwind 9/9 + ZMM0..5/16..31==0)
 ==============================================================================
 VERIFICATION VERDICT: ALL_9_SUITES_PASS (fails=0)
 ==============================================================================
 
 ==============================================================================
-TANT-092 THROUGHPUT BENCHMARK (Lean Native Library vs C99 Radix-2^64 Reference)
+TANT-093 THROUGHPUT BENCHMARK (Lean Native Library vs C99 Radix-2^64 Reference)
 ==============================================================================
 Payload  |    ChaCha20 |    Poly1305 |   AEAD Seal |   AEAD Open |  C-R64 Seal | Speedup
 ---------|-------------|-------------|-------------|-------------|-------------|--------
-64 B     |    0.57 GB/s |    3.36 GB/s |    0.22 GB/s |    0.17 GB/s |    0.25 GB/s |   0.88x
-1 KiB    |    5.67 GB/s |    3.98 GB/s |    1.66 GB/s |    1.66 GB/s |    0.57 GB/s |   2.93x
-16 KiB   |    6.02 GB/s |    4.05 GB/s |    2.42 GB/s |    2.46 GB/s |    0.63 GB/s |   3.82x
-64 KiB   |    6.07 GB/s |    4.20 GB/s |    2.48 GB/s |    2.42 GB/s |    0.55 GB/s |   4.54x
-1 MiB    |    5.84 GB/s |    4.17 GB/s |    2.46 GB/s |    2.47 GB/s |    0.58 GB/s |   4.27x
+64 B     |    0.54 GB/s |    1.89 GB/s |    0.28 GB/s |    0.17 GB/s |    0.24 GB/s |   1.13x
+1 KiB    |    5.87 GB/s |    8.49 GB/s |    2.41 GB/s |    2.04 GB/s |    0.56 GB/s |   4.32x
+16 KiB   |    6.67 GB/s |   17.37 GB/s |    4.53 GB/s |    4.51 GB/s |    0.50 GB/s |   9.03x
+64 KiB   |    6.49 GB/s |   18.37 GB/s |    4.80 GB/s |    4.80 GB/s |    0.57 GB/s |   8.46x
+1 MiB    |    6.71 GB/s |   18.69 GB/s |    4.94 GB/s |    4.87 GB/s |    0.60 GB/s |   8.21x
 
 [Tamper Demo]
   Plaintext : Tant Zero-Axiom Native RFC 8439 ChaCha20-Poly1305 AEAD payload!

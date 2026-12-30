@@ -375,6 +375,8 @@ private def emitCpuFeaturesFn (win64 : Bool) (fnStart : Nat) : ByteArray × Nat 
   let jDone4 := buf.size
   buf := buf ++ jccRel32 CC_NE 0
   buf := buf ++ movImm32 RAX 2 ++ orRR64 R14 RAX
+  -- Test AVX-512 IFMA (Leaf 7 EBX bit 21 -> shift right 19 -> public bit 2 = 0x4, gated on AVX512F + OSXSAVE + XCR0!)
+  buf := buf ++ movRR64 RAX R13 ++ shrImm64 RAX 19 ++ andImm64 RAX 4 ++ orRR64 R14 RAX
 
   let doneLbl := buf.size
   buf := patchI32LE buf (jDone1 + 2) (Int.ofNat doneLbl - Int.ofNat (jDone1 + 6))
@@ -460,14 +462,63 @@ private def emitChaCha20BlockFn (win64 : Bool) : ByteArray × Nat × Nat := Id.r
 
 /-! ## 2. `tant_chacha20_xor(key32, counter, nonce12, src, dst, len) -> u64` -/
 
-private def emitAvx512QR (a b c d : Nat) : ByteArray :=
-  vpaddd a a b ++ vpxord d d a ++ vprold d d 16 ++
-  vpaddd c c d ++ vpxord b b c ++ vprold b b 12 ++
-  vpaddd a a b ++ vpxord d d a ++ vprold d d 8  ++
-  vpaddd c c d ++ vpxord b b c ++ vprold b b 7
+-- Schedule four independent ChaCha20 columns together; diagonal permutation is a pure register rename.
+private def stripes (diag : Bool) : ByteArray := Id.run do
+  let mut z := ByteArray.empty
+  let reg := fun (row i : Nat) => 16 + row * 4 + (i + (if diag then row else 0)) % 4
+  for (d, s, x, k) in [(0, 1, 3, 16), (2, 3, 1, 12), (0, 1, 3, 8), (2, 3, 1, 7)] do
+    for i in [0:4] do z := z ++ vpaddd (reg d i) (reg d i) (reg s i)
+    for i in [0:4] do z := z ++ vpxord (reg x i) (reg x i) (reg d i)
+    for i in [0:4] do z := z ++ vprold (reg x i) (reg x i) k
+  return z
+
+-- RBP < 512, R11 = bounded stack stream, R15 = source, RBX = destination.
+private def xorBounded (start : ByteArray) : ByteArray := Id.run do
+  let mut buf := start ++ cmpImm64 RBP 64
+  let less := buf.size; buf := buf ++ jccRel32 CC_B 0
+  let blocks := buf.size
+  buf := buf ++ vmovdqu32Load 0 R11 0 ++ vmovdqu32Load 1 R15 0 ++
+    vpxord 0 0 1 ++ vmovdqu32Store 0 RBX 0 ++ addImm64 R11 64 ++
+    addImm64 R15 64 ++ addImm64 RBX 64 ++ subImm64 RBP 64 ++ cmpImm64 RBP 64
+  buf := buf ++ jccRel32 CC_AE (Int.ofNat blocks - Int.ofNat (buf.size + 6))
+  let words := buf.size
+  buf := patchI32LE buf (less + 2) (Int.ofNat words - Int.ofNat (less + 6))
+  buf := buf ++ cmpImm64 RBP 8
+  let bytesExit := buf.size; buf := buf ++ jccRel32 CC_B 0
+  buf := buf ++ load64Base RAX R11 0 ++ load64Base RCX R15 0 ++ xorRR64 RAX RCX ++
+    store64Base RAX RBX 0 ++ addImm64 R11 8 ++ addImm64 R15 8 ++ addImm64 RBX 8 ++ subImm64 RBP 8
+  buf := buf ++ jmpRel32 (Int.ofNat words - Int.ofNat (buf.size + 5))
+  buf := patchI32LE buf (bytesExit + 2) (Int.ofNat buf.size - Int.ofNat (bytesExit + 6))
+  buf := buf ++ xorRR64 R10 R10
+  let bytes := buf.size
+  buf := buf ++ cmpRR64 R10 RBP
+  let noTail := buf.size; buf := buf ++ jccRel32 CC_AE 0
+  buf := buf ++ load8ZxIdx RAX R15 R10 ++ load8ZxIdx RCX R11 R10 ++ xorRR64 RAX RCX ++
+    store8Idx RAX RBX R10 ++ addImm64 R10 1
+  buf := buf ++ jmpRel32 (Int.ofNat bytes - Int.ofNat (buf.size + 5))
+  buf := patchI32LE buf (noTail + 2) (Int.ofNat buf.size - Int.ofNat (noTail + 6))
+  return buf
+
+-- For 15 or 16 consecutive block vectors, handle a full 512 B prefix directly;
+-- stage at most eight more blocks on stack for the variable-length tail.
+private def xorShortBatch (start : ByteArray) (first scratch : Nat) : ByteArray := Id.run do
+  let mut z := start ++ cmpImm64 RBP 512
+  let small := z.size; z := z ++ jccRel32 CC_B 0
+  for i in [0:8] do
+    z := z ++ vmovdqu32Load (i % 4) R15 i ++ vpxord (first + i) (first + i) (i % 4) ++
+      vmovdqu32Store (first + i) RBX i
+  z := z ++ addImm64 R15 512 ++ addImm64 RBX 512 ++ subImm64 RBP 512
+  for i in [0:32 - (first + 8)] do z := z ++ vmovdqu32Store (first + 8 + i) RSP (scratch + i)
+  let join := z.size; z := z ++ jmpRel32 0
+  z := patchI32LE z (small + 2) (Int.ofNat z.size - Int.ofNat (small + 6))
+  for i in [0:8] do z := z ++ vmovdqu32Store (first + i) RSP (scratch + i)
+  z := patchI32LE z (join + 1) (Int.ofNat z.size - Int.ofNat (join + 5))
+  return xorBounded (z ++ leaBase R11 RSP (scratch * 64))
+
+private def broadcastMem (d base off : Nat) : ByteArray := evexMem64 2 1 0 0x58 d base off
 
 private def emitChaCha20XorFn (win64 : Bool) (fnStart offCpu offBlock : Nat) : ByteArray × Nat × Nat × Nat := Id.run do
-  let frame : Nat := 200
+  let frame : Nat := 904
   let mut buf := emitPrologue win64 frame
   let prologLen := buf.size
 
@@ -499,7 +550,9 @@ private def emitChaCha20XorFn (win64 : Bool) (fnStart offCpu offBlock : Nat) : B
   buf := buf ++ addRR64 RAX RCX ++ movImm64 RDX 0x100000000 ++ cmpRR64 RAX RDX
   let jOvf2 := buf.size; buf := buf ++ jccRel32 CC_A 0
 
-  -- M2: Partial-overlap guard (exact src == dst allowed; partial overlap rejected rc = 4!)
+  -- M2 + R1: Overlap guards:
+  --   1) Partial src/dst overlap rejected (exact src == dst allowed)
+  --   2) ANY dst[0..len) overlap with key32[0..32) or nonce12[0..12) rejected with RC_OVERLAP (4)!
   buf := buf ++ cmpRR64 R15 RBX
   let jSamePtr := buf.size; buf := buf ++ jccRel32 CC_E 0
   buf := buf ++ movRR64 RAX RBX ++ subRR64 RAX R15 ++ cmpRR64 RAX RBP
@@ -509,8 +562,21 @@ private def emitChaCha20XorFn (win64 : Bool) (fnStart offCpu offBlock : Nat) : B
   let afterOvl := buf.size
   buf := patchI32LE buf (jSamePtr + 2) (Int.ofNat afterOvl - Int.ofNat (jSamePtr + 6))
 
-  -- H1: Fast-path check: len >= 1024 AND 1-time cached CPUID/OSXSAVE/XCR0 supports AVX-512F!
-  buf := buf ++ cmpImm64 RBP 1024
+  buf := buf ++ movRR64 RAX RBX ++ subRR64 RAX R12 ++ cmpImm64 RAX 32
+  let jOvlK1 := buf.size; buf := buf ++ jccRel32 CC_B 0
+  buf := buf ++ movRR64 RAX R12 ++ subRR64 RAX RBX ++ cmpRR64 RAX RBP
+  let jOvlK2 := buf.size; buf := buf ++ jccRel32 CC_B 0
+  buf := buf ++ movRR64 RAX RBX ++ subRR64 RAX R14 ++ cmpImm64 RAX 12
+  let jOvlN1 := buf.size; buf := buf ++ jccRel32 CC_B 0
+  buf := buf ++ movRR64 RAX R14 ++ subRR64 RAX RBX ++ cmpRR64 RAX RBP
+  let jOvlN2 := buf.size; buf := buf ++ jccRel32 CC_B 0
+
+  -- Size and padded counter safety: only lanes below 2^32 may enter 16-lane AVX-512 path.
+  buf := buf ++ movImm64 RAX 0xFFFFFFFF ++ andRR64 R13 RAX ++
+    movRR64 RAX RBP ++ addImm64 RAX 1023 ++ shrImm64 RAX 10 ++ shlImm64 RAX 4 ++
+    addRR64 RAX R13 ++ movImm64 RCX 0x100000000 ++ cmpRR64 RAX RCX
+  let jPad := buf.size; buf := buf ++ jccRel32 CC_A 0
+  buf := buf ++ cmpImm64 RBP 128
   let jSkipAvx1 := buf.size; buf := buf ++ jccRel32 CC_B 0
   let (bCached, pDispXor) := emitLoadCpuFeaturesCached fnStart offCpu buf
   buf := bCached
@@ -521,33 +587,40 @@ private def emitChaCha20XorFn (win64 : Bool) (fnStart offCpu offBlock : Nat) : B
   for i in [0:16] do
     buf := buf ++ movImm32 RAX i ++ store32Base RAX RSP (64 + i * 4)
 
-  -- === 16-BLOCK (1,024 B/iter) IN-REGISTER AVX-512 CHACHA20 LOOP ===
-  let avxLoop := buf.size
+  -- === 16-BLOCK (1,024 B/iter) SCHEDULED AVX-512 CHACHA20 LOOP (with precomputed round-1 columns 1..3) ===
   let consts : Array Nat := #[0x61707865, 0x3320646e, 0x79622d32, 0x6b206574]
   for i in [0:4] do
     buf := buf ++ movImm32 RAX consts[i]! ++ vpbroadcastdGpr (16 + i) RAX
-  for i in [0:8] do
-    buf := buf ++ load32Base RAX R12 (i * 4) ++ vpbroadcastdGpr (20 + i) RAX
-  buf := buf ++ vpbroadcastdGpr 28 R13 ++ vmovdqu32Load 5 RSP 1 ++ vpaddd 28 28 5
-  for i in [0:3] do
-    buf := buf ++ load32Base RAX R14 (i * 4) ++ vpbroadcastdGpr (29 + i) RAX
-
-  buf := buf ++ movImm32 R10 10
+  for i in [0:8] do buf := buf ++ broadcastMem (20 + i) R12 i
+  for i in [0:3] do buf := buf ++ broadcastMem (29 + i) R14 i
+  for i in [1:4] do
+    let a := 16 + i; let b := 20 + i; let c := 24 + i; let d := 28 + i
+    buf := buf ++ vpaddd a a b ++ vpxord d d a ++ vprold d d 16 ++
+      vpaddd c c d ++ vpxord b b c ++ vprold b b 12 ++
+      vpaddd a a b ++ vpxord d d a ++ vprold d d 8 ++
+      vpaddd c c d ++ vpxord b b c ++ vprold b b 7
+    for j in [0:4] do buf := buf ++ vmovdqu32Store (a + 4 * j) RSP (1 + i + 3 * j)
+  buf := buf ++ vmovdqu32Load 5 RSP 1
+  let avxLoop := buf.size
+  buf := buf ++ vpbroadcastdGpr 28 R13 ++ movImm32 RAX consts[0]! ++
+    vpbroadcastdGpr 16 RAX ++ broadcastMem 20 R12 0 ++ broadcastMem 24 R12 4 ++
+    vpaddd 28 28 5
+  let qr := #[vpaddd 16 16 20, vpxord 28 28 16, vprold 28 28 16,
+    vpaddd 24 24 28, vpxord 20 20 24, vprold 20 20 12,
+    vpaddd 16 16 20, vpxord 28 28 16, vprold 28 28 8,
+    vpaddd 24 24 28, vpxord 20 20 24, vprold 20 20 7]
+  for j in [0:12] do
+    buf := buf ++ qr[j]! ++ vmovdqu32Load (17 + 4 * (j / 3) + j % 3) RSP (2 + j)
+  buf := buf ++ stripes true ++ movImm32 R10 9
   let drLoop := buf.size
-  buf := buf ++ emitAvx512QR 16 20 24 28 ++ emitAvx512QR 17 21 25 29 ++
-                emitAvx512QR 18 22 26 30 ++ emitAvx512QR 19 23 27 31 ++
-                emitAvx512QR 16 21 26 31 ++ emitAvx512QR 17 22 27 28 ++
-                emitAvx512QR 18 23 24 29 ++ emitAvx512QR 19 20 25 30
-  buf := buf ++ subImm64 R10 1 ++ cmpImm64 R10 0
+  buf := buf ++ stripes false ++ stripes true ++ subImm64 R10 1
   buf := buf ++ jccRel32 CC_NE (Int.ofNat drLoop - Int.ofNat (buf.size + 6))
-
   for i in [0:4] do
-    buf := buf ++ movImm32 RAX consts[i]! ++ vpbroadcastdGpr 0 RAX ++ vpaddd (16 + i) (16 + i) 0
+    buf := buf ++ movImm32 RAX consts[i]! ++ vpbroadcastdGpr i RAX ++ vpaddd (16 + i) (16 + i) i
   for i in [0:8] do
-    buf := buf ++ load32Base RAX R12 (i * 4) ++ vpbroadcastdGpr 0 RAX ++ vpaddd (20 + i) (20 + i) 0
+    buf := buf ++ broadcastMem (i % 4) R12 i ++ vpaddd (20 + i) (20 + i) (i % 4)
   buf := buf ++ vpbroadcastdGpr 0 R13 ++ vpaddd 0 0 5 ++ vpaddd 28 28 0
-  for i in [0:3] do
-    buf := buf ++ load32Base RAX R14 (i * 4) ++ vpbroadcastdGpr 0 RAX ++ vpaddd (29 + i) (29 + i) 0
+  for i in [0:3] do buf := buf ++ broadcastMem i R14 i ++ vpaddd (29 + i) (29 + i) i
 
   for g in [0:4] do
     let a := 16 + g * 4; let b := a + 1; let c := a + 2; let d := a + 3
@@ -561,20 +634,28 @@ private def emitChaCha20XorFn (win64 : Bool) (fnStart offCpu offBlock : Nat) : B
       vshuff32x4 0 g0 g1 0x44 ++ vshuff32x4 1 g2 g3 0x44 ++
       vshuff32x4 2 g0 g1 0xEE ++ vshuff32x4 3 g2 g3 0xEE ++
       vshuff32x4 g0 0 1 0x88 ++ vshuff32x4 g1 0 1 0xDD ++
-      vshuff32x4 g2 2 3 0x88 ++ vshuff32x4 g3 2 3 0xDD ++
-      vmovdqu32Load 4 R15 k        ++ vpxord g0 g0 4 ++ vmovdqu32Store g0 RBX k ++
-      vmovdqu32Load 4 R15 (k + 4)  ++ vpxord g1 g1 4 ++ vmovdqu32Store g1 RBX (k + 4) ++
-      vmovdqu32Load 4 R15 (k + 8)  ++ vpxord g2 g2 4 ++ vmovdqu32Store g2 RBX (k + 8) ++
-      vmovdqu32Load 4 R15 (k + 12) ++ vpxord g3 g3 4 ++ vmovdqu32Store g3 RBX (k + 12)
-
+      vshuff32x4 g2 2 3 0x88 ++ vshuff32x4 g3 2 3 0xDD
+  buf := buf ++ cmpImm64 RBP 1024
+  let shortBatch := buf.size; buf := buf ++ jccRel32 CC_B 0
+  for i in [0:16] do
+    buf := buf ++ vmovdqu32Load (i % 4) R15 i ++ vpxord (16 + i) (16 + i) (i % 4) ++ vmovdqu32Store (16 + i) RBX i
   buf := buf ++ addImm64 R13 16 ++ addImm64 R15 1024 ++ addImm64 RBX 1024 ++ subImm64 RBP 1024 ++
-                cmpImm64 RBP 1024
+    cmpImm64 RBP 128
   buf := buf ++ jccRel32 CC_AE (Int.ofNat avxLoop - Int.ofNat (buf.size + 6))
+  buf := buf ++ vpxord 0 0 0
+  for j in [2:14] do buf := buf ++ vmovdqu32Store 0 RSP j
+  let finished := buf.size; buf := buf ++ jmpRel32 0
+  buf := patchI32LE buf (shortBatch + 2) (Int.ofNat buf.size - Int.ofNat (shortBatch + 6))
+  buf := xorShortBatch buf 16 2
+  buf := buf ++ xorRR64 RBP RBP ++ vpxord 0 0 0
+  for j in [2:14] do buf := buf ++ vmovdqu32Store 0 RSP j
+  buf := patchI32LE buf (finished + 1) (Int.ofNat buf.size - Int.ofNat (finished + 5))
   -- M3: Scrub ALL 22 volatile ZMMs (zmm0..5 + zmm16..31) before vzeroupper!
   buf := buf ++ emitScrubVolatileZmms
 
   -- === 64-BYTE SCALAR BLOCK LOOP (works on ALL x86-64 CPUs!) ===
   let blkLoop := buf.size
+  buf := patchI32LE buf (jPad + 2) (Int.ofNat blkLoop - Int.ofNat (jPad + 6))
   buf := patchI32LE buf (jSkipAvx1 + 2) (Int.ofNat blkLoop - Int.ofNat (jSkipAvx1 + 6))
   buf := patchI32LE buf (jSkipAvx2 + 2) (Int.ofNat blkLoop - Int.ofNat (jSkipAvx2 + 6))
   buf := buf ++ cmpImm64 RBP 64
@@ -637,6 +718,10 @@ private def emitChaCha20XorFn (win64 : Bool) (fnStart offCpu offBlock : Nat) : B
   let ovlLbl := buf.size
   buf := patchI32LE buf (jOvl1 + 2) (Int.ofNat ovlLbl - Int.ofNat (jOvl1 + 6))
   buf := patchI32LE buf (jOvl2 + 2) (Int.ofNat ovlLbl - Int.ofNat (jOvl2 + 6))
+  buf := patchI32LE buf (jOvlK1 + 2) (Int.ofNat ovlLbl - Int.ofNat (jOvlK1 + 6))
+  buf := patchI32LE buf (jOvlK2 + 2) (Int.ofNat ovlLbl - Int.ofNat (jOvlK2 + 6))
+  buf := patchI32LE buf (jOvlN1 + 2) (Int.ofNat ovlLbl - Int.ofNat (jOvlN1 + 6))
+  buf := patchI32LE buf (jOvlN2 + 2) (Int.ofNat ovlLbl - Int.ofNat (jOvlN2 + 6))
   buf := buf ++ movImm32 RAX RC_OVERLAP ++ emitEpilogue frame
   return (buf, prologLen, frame, pDispXor)
 
@@ -692,15 +777,133 @@ private def emitPolyInitInternal (win64 : Bool) : ByteArray × Nat × Nat := Id.
   buf := buf ++ xorRR64 RAX RAX ++ emitEpilogue frame
   return (buf, prologLen, frame)
 
+/-! ### 8-Lane AVX-512 IFMA Bulk Poly1305 (44/44/42-bit limbs, paired-octet reduction) -/
+
+private def vaddq (d a b : Nat) := evexRR 1 1 1 0xD4 d a b
+private def vandq (d a b : Nat) := evexRR 1 1 1 0xDB d a b
+private def vshr (d a k : Nat) := evexRR 1 1 1 0x73 2 d a (b1 k)
+private def vshl (d a k : Nat) := evexRR 1 1 1 0x73 6 d a (b1 k)
+private def vbq (d g : Nat) := evexRR 2 1 1 0x7C d 0 g
+private def vmacL (d a b : Nat) := evexRR 2 1 1 0xB4 d a b
+private def vmacH (d a b : Nat) := evexRR 2 1 1 0xB5 d a b
+
+private def storeLimbs (start : Nat) (power : Bool) : ByteArray := Id.run do
+  let mut z := movImm64 RDI 0xfffffffffff ++ movRR64 RAX R8 ++ andRR64 RAX RDI ++
+    store64Base RAX RSP start ++ movRR64 RAX R8 ++ shrImm64 RAX 44 ++ movRR64 RSI R9 ++
+    shlImm64 RSI 20 ++ orRR64 RAX RSI ++ andRR64 RAX RDI ++ store64Base RAX RSP (start + 64) ++
+    movRR64 RSI R9 ++ shrImm64 RSI 24 ++ movRR64 RCX R10 ++ shlImm64 RCX 40 ++
+    orRR64 RSI RCX ++ store64Base RSI RSP (start + 128)
+  if power then
+    z := z ++ movImm32 RDX 20 ++ imulRR64 RAX RDX ++ imulRR64 RSI RDX ++
+      store64Base RAX RSP (start + 192) ++ store64Base RSI RSP (start + 256)
+  return z
+
+private def loadOctet : ByteArray :=
+  vmovdqu32Load 21 RBX 0 ++ vmovdqu32Load 22 RBX 1 ++
+  vpunpcklqdq 23 21 22 ++ vpunpckhqdq 24 21 22 ++
+  vandq 21 23 3 ++ vshr 22 23 44 ++ vshl 25 24 20 ++
+  vaddq 0 0 21 ++ vaddq 22 22 25 ++ vshr 24 24 24 ++
+  vandq 22 22 3 ++ vaddq 2 2 5 ++ vaddq 1 1 22 ++ vaddq 2 2 24
+
+private def loadSecond : ByteArray :=
+  vmovdqu32Load 0 RBX 2 ++ vmovdqu32Load 1 RBX 3 ++
+  vpunpcklqdq 2 0 1 ++ vpunpckhqdq 1 0 1 ++ vandq 0 2 3 ++ vshr 2 2 44 ++
+  vshl 5 1 20 ++ vaddq 5 5 2 ++ vshr 2 1 24 ++ vandq 1 5 3 ++
+  vbq 5 R8 ++ vaddq 2 2 5
+
+private def accumulate (base : Nat) : ByteArray := Id.run do
+  let mut z := ByteArray.empty
+  for k in [0:3] do
+    let x := base + #[0, 4, 3][k]!
+    let y := base + #[1, 0, 4][k]!
+    let w := base + #[2, 1, 0][k]!
+    z := z ++ vmacL 21 k x ++ vmacL 22 k y ++ vmacL 23 k w ++
+              vmacH 24 k x ++ vmacH 25 k y ++ vmacH 26 k w
+  return z
+
+private def timesOctet (pair : Bool := false) : ByteArray := Id.run do
+  let mut z := ByteArray.empty
+  for i in [21:27] do z := z ++ vpxord i i i
+  if pair then z := z ++ accumulate 27 ++ loadSecond
+  z := z ++ accumulate 16
+  z := z ++ vshl 24 24 8 ++ vshl 25 25 8 ++ vshl 26 26 10 ++
+       vshr 1 21 44 ++ vandq 0 21 3 ++ vaddq 22 22 24 ++ vaddq 23 23 25 ++
+       vaddq 22 22 1 ++ vshr 24 22 44 ++ vandq 1 22 3 ++
+       vaddq 23 23 24 ++ vshr 25 23 42 ++ vandq 2 23 4 ++
+       vaddq 26 26 25 ++ vshl 23 26 2 ++ vaddq 0 0 26 ++ vaddq 0 0 23 ++
+       vshr 24 0 44 ++ vandq 0 0 3 ++ vaddq 1 1 24
+  return z
+
+private def sumLanes (dst off : Nat) : ByteArray := Id.run do
+  let mut z := load64Base dst RSP off
+  for i in [1:8] do z := z ++ load64Base RAX RSP (off + 8 * i) ++ addRR64 dst RAX
+  return z
+
+private def emitIfmaUpdate (buf : ByteArray) : ByteArray := Id.run do
+  let mut z := buf ++ cmpImm64 RBP 1024
+  let skipLen := z.size; z := z ++ jccRel32 CC_B 0
+  -- Require BMI2 (bit 0) + AVX512F+OS (bit 1) + AVX512IFMA (bit 2) == 7!
+  z := z ++ movRR64 RAX R11 ++ andImm64 RAX 7 ++ cmpImm64 RAX 7
+  let skipCpu := z.size; z := z ++ jccRel32 CC_NE 0
+  z := z ++ vpxord 0 0 0
+  for i in [6:9] do z := z ++ vmovdqu32Store 0 RSP i
+  z := z ++ storeLimbs 384 false
+  z := z ++ movRR64 R8 R12 ++ movRR64 R9 R13 ++ xorRR64 R10 R10
+  for lane in [7, 5, 3, 1, 6, 4, 2, 0] do
+    z := z ++ storeLimbs (64 + lane * 8) true
+    if lane != 0 then
+      z := z ++ xorRR64 RAX RAX ++ xorRR64 RCX RCX ++ xorRR64 R11 R11 ++ emitPoly1305BlockMulBmi2
+  for i in [0:3] do z := z ++ vmovdqu32Load i RSP (i + 6)
+  for i in [0:5] do z := z ++ load64Base RAX RSP (64 + i * 64) ++ vbq (16 + i) RAX
+  z := z ++ movImm64 RAX 0xfffffffffff ++ vbq 3 RAX ++
+    movImm64 RAX 0x3ffffffffff ++ vbq 4 RAX ++ movImm64 RAX 0x10000000000 ++ vbq 5 RAX
+  z := z ++ cmpImm64 RBP 4096
+  let skipPair := z.size; z := z ++ jccRel32 CC_B 0
+  z := z ++ movImm32 RAX 8 ++ store64Base RAX RSP 384
+  let power := z.size
+  z := z ++ xorRR64 RAX RAX ++ xorRR64 RCX RCX ++ xorRR64 R11 R11 ++ emitPoly1305BlockMulBmi2 ++
+    load64Base RAX RSP 384 ++ subImm64 RAX 1 ++ store64Base RAX RSP 384
+  z := z ++ jccRel32 CC_NE (Int.ofNat power - Int.ofNat (z.size + 6))
+  z := z ++ storeLimbs 384 false ++ load64Base RAX RSP 384 ++ vbq 27 RAX ++
+    load64Base RAX RSP 448 ++ vbq 28 RAX ++ load64Base RCX RSP 512 ++ vbq 29 RCX ++
+    movImm32 RDX 20 ++ imulRR64 RAX RDX ++ vbq 30 RAX ++ imulRR64 RCX RDX ++ vbq 31 RCX ++
+    movImm64 R8 0x10000000000
+  let pairLoop := z.size
+  z := z ++ loadOctet ++ timesOctet true ++ addImm64 RBX 256 ++ subImm64 RBP 256 ++ cmpImm64 RBP 384
+  z := z ++ jccRel32 CC_AE (Int.ofNat pairLoop - Int.ofNat (z.size + 6))
+  z := patchI32LE z (skipPair + 2) (Int.ofNat z.size - Int.ofNat (skipPair + 6))
+  z := z ++ cmpImm64 RBP 256
+  let last := z.size; z := z ++ jccRel32 CC_B 0
+  let loop := z.size
+  z := z ++ loadOctet ++ timesOctet false ++ addImm64 RBX 128 ++ subImm64 RBP 128 ++ cmpImm64 RBP 256
+  z := z ++ jccRel32 CC_AE (Int.ofNat loop - Int.ofNat (z.size + 6))
+  z := patchI32LE z (last + 2) (Int.ofNat z.size - Int.ofNat (last + 6))
+  for i in [0:5] do z := z ++ vmovdqu32Load (16 + i) RSP (1 + i)
+  z := z ++ loadOctet ++ timesOctet false ++ addImm64 RBX 128 ++ subImm64 RBP 128
+  for i in [0:3] do z := z ++ vmovdqu32Store i RSP (i + 6)
+  z := z ++ sumLanes R8 384 ++ sumLanes R9 448 ++ sumLanes R10 512
+  z := z ++ movRR64 RAX R9 ++ shlImm64 RAX 44 ++ shrImm64 R9 20 ++
+    addRR64 R8 RAX ++ adcImm64 R9 0 ++ movRR64 RCX R10 ++ shlImm64 RCX 24 ++
+    shrImm64 R10 40 ++ addRR64 R9 RCX ++ adcImm64 R10 0 ++
+    movRR64 RAX R10 ++ shrImm64 RAX 2 ++ andImm64 R10 3 ++
+    movImm32 RCX 5 ++ imulRR64 RAX RCX ++ addRR64 R8 RAX ++ adcImm64 R9 0 ++ adcImm64 R10 0
+  z := z ++ vpxord 0 0 0
+  for i in [1:9] do z := z ++ vmovdqu32Store 0 RSP i
+  z := z ++ emitScrubVolatileZmms ++ movImm32 R11 1
+  z := patchI32LE z (skipLen + 2) (Int.ofNat z.size - Int.ofNat (skipLen + 6))
+  z := patchI32LE z (skipCpu + 2) (Int.ofNat z.size - Int.ofNat (skipCpu + 6))
+  return z
+
 private def emitPolyUpdateInternal (win64 : Bool) (fnStart offCpu : Nat) : ByteArray × Nat × Nat × Nat := Id.run do
-  -- Frame = 72 B (72 % 16 == 8 -> 16B aligned!): [0..31]=Win64 call shadow, [32..47]=padBuf16, [48]=statePtr, [56]=isAeadPad
-  let frame : Nat := 72
+  -- Frame = 584 B (584 % 16 == 8 -> 16B aligned!): [0..31]=Win64 call shadow, [32..47]=padBuf16,
+  -- [48]=statePtr, [56]=isAeadPad, [64..575]=IFMA scratch rows 1..8 (zeroized before exit!)
+  let frame : Nat := 584
   let mut buf := emitPrologue win64 frame
   let prologLen := buf.size
   buf := buf ++ store64Base RCX RSP 48 ++ store64Base R9 RSP 56 ++
                 movRR64 RBX RDX ++ movRR64 RBP R8
 
-  -- H1: 1-time cached CPUID check for BMI2 before entering fast mulx loop (~0.3 ns hit!)
+  -- H1: 1-time cached CPUID check for IFMA / BMI2 (~0.3 ns hit!)
   buf := buf ++ cmpImm64 RBP 16
   let jSkipHot := buf.size; buf := buf ++ jccRel32 CC_B 0
   let (bCached, pDispPoly) := emitLoadCpuFeaturesCached fnStart offCpu buf
@@ -709,6 +912,7 @@ private def emitPolyUpdateInternal (win64 : Bool) (fnStart offCpu : Nat) : ByteA
   buf := buf ++ load64Base RCX RSP 48 ++
                 load64Base R8 RCX 0 ++ load64Base R9 RCX 8 ++ load64Base R10 RCX 16 ++
                 load64Base R12 RCX 24 ++ load64Base R13 RCX 32 ++ load64Base R14 RCX 40
+  buf := emitIfmaUpdate buf
   buf := buf ++ andImm64 R11 1 ++ cmpImm64 R11 0
   let jBaseLoop := buf.size; buf := buf ++ jccRel32 CC_E 0
 
@@ -886,8 +1090,8 @@ private def emitCheckAnyOverlap (buf0 : ByteArray) (p1Off l1ConstOrOff p2Off l2C
   buf := patchI32LE buf (jOk3 + 1) (Int.ofNat okLbl - Int.ofNat (jOk3 + 5))
   return (buf, [jOvl1, jOvl2])
 
-private def emitAeadSealFn (win64 : Bool) (fnStart offBlock offXor offInit offUpd offFin : Nat) : ByteArray × Nat × Nat := Id.run do
-  let frame : Nat := 264
+private def emitAeadSealFn (win64 : Bool) (fnStart offCpu offBlock offXor offInit offUpd offFin : Nat) : ByteArray × Nat × Nat × Nat := Id.run do
+  let frame : Nat := 776
   let mut buf := emitPrologue win64 frame
   let prologLen := buf.size
   buf := buf ++ save8ArgsToStack win64 frame 192
@@ -918,15 +1122,20 @@ private def emitAeadSealFn (win64 : Bool) (fnStart offBlock offXor offInit offUp
   buf := buf ++ load64Base RAX RSP 232 ++ movImm64 RCX 0x3FFFFFFFC0 ++ cmpRR64 RAX RCX
   let jOvf := buf.size; buf := buf ++ jccRel32 CC_A 0
 
-  -- M2: Aliasing checks: ct must NOT overlap key(32), nonce(12), aad(aadLen), tag(16);
-  --     ct vs pt partial overlap is checked inside tant_chacha20_xor (exact pt == ct allowed!)
+  -- M2 + R2: Aliasing checks:
+  --   ct must NOT overlap key(32), nonce(12), aad(aadLen), tag(16)
+  --   tag(16) must NOT overlap key(32), nonce(12), aad(aadLen), pt(ptLen)
   let mut ovlPatches : List Nat := []
   let (b1', p1) := emitCheckAnyOverlap buf 240 232 192 32 false true;  buf := b1'; ovlPatches := ovlPatches ++ p1
   let (b2', p2) := emitCheckAnyOverlap buf 240 232 200 12 false true;  buf := b2'; ovlPatches := ovlPatches ++ p2
   let (b3', p3) := emitCheckAnyOverlap buf 240 232 208 216 false false; buf := b3'; ovlPatches := ovlPatches ++ p3
   let (b4', p4) := emitCheckAnyOverlap buf 240 232 248 16 false true;  buf := b4'; ovlPatches := ovlPatches ++ p4
+  let (b5', p5) := emitCheckAnyOverlap buf 248 16  192 32 true  true;  buf := b5'; ovlPatches := ovlPatches ++ p5
+  let (b6', p6) := emitCheckAnyOverlap buf 248 16  200 12 true  true;  buf := b6'; ovlPatches := ovlPatches ++ p6
+  let (b7', p7) := emitCheckAnyOverlap buf 248 16  208 216 true false; buf := b7'; ovlPatches := ovlPatches ++ p7
+  let (b8', p8) := emitCheckAnyOverlap buf 248 16  224 232 true false; buf := b8'; ovlPatches := ovlPatches ++ p8
 
-  -- Also check partial overlap pt vs ct BEFORE mutating anything!
+  -- Check partial overlap pt vs ct BEFORE mutating anything (exact pt == ct allowed!)
   buf := buf ++ load64Base RBP RSP 232 ++ cmpImm64 RBP 0
   let jSkipPtOvl := buf.size; buf := buf ++ jccRel32 CC_E 0
   buf := buf ++ load64Base RAX RSP 224 ++ load64Base RCX RSP 240 ++ cmpRR64 RAX RCX
@@ -938,6 +1147,53 @@ private def emitAeadSealFn (win64 : Bool) (fnStart offBlock offXor offInit offUp
   let okPtOvl := buf.size
   buf := patchI32LE buf (jSkipPtOvl + 2) (Int.ofNat okPtOvl - Int.ofNat (jSkipPtOvl + 6))
   buf := patchI32LE buf (jSamePtCt + 2) (Int.ofNat okPtOvl - Int.ofNat (jSamePtCt + 6))
+
+  -- Short-message AVX-512 fast path (64..960 B): lane 0 generates OTK while lanes 1..15 generate keystream!
+  buf := buf ++ cmpImm64 RBP 64
+  let tiny := buf.size; buf := buf ++ jccRel32 CC_B 0
+  buf := buf ++ cmpImm64 RBP 960
+  let bulk := buf.size; buf := buf ++ jccRel32 CC_A 0
+  let (bSealCpu, pDispSeal) := emitLoadCpuFeaturesCached fnStart offCpu buf
+  buf := bSealCpu
+  buf := buf ++ andImm64 RAX 2 ++ cmpImm64 RAX 0
+  let scalar := buf.size; buf := buf ++ jccRel32 CC_E 0
+  buf := buf ++ load64Base R12 RSP 192 ++ load64Base R14 RSP 200 ++
+    load64Base R15 RSP 224 ++ load64Base RBX RSP 240
+  let consts : Array Nat := #[0x61707865, 0x3320646e, 0x79622d32, 0x6b206574]
+  for i in [0:16] do buf := buf ++ movImm32 RAX i ++ store32Base RAX RSP (256 + i * 4)
+  for i in [0:4] do buf := buf ++ movImm32 RAX consts[i]! ++ vpbroadcastdGpr (16 + i) RAX
+  for i in [0:8] do buf := buf ++ broadcastMem (20 + i) R12 i
+  buf := buf ++ vmovdqu32Load 28 RSP 4
+  for i in [0:3] do buf := buf ++ broadcastMem (29 + i) R14 i
+  buf := buf ++ movImm32 R10 10
+  let round := buf.size
+  buf := buf ++ stripes false ++ stripes true ++ subImm64 R10 1
+  buf := buf ++ jccRel32 CC_NE (Int.ofNat round - Int.ofNat (buf.size + 6))
+  for i in [0:4] do
+    buf := buf ++ movImm32 RAX consts[i]! ++ vpbroadcastdGpr i RAX ++ vpaddd (16 + i) (16 + i) i
+  for i in [0:8] do buf := buf ++ broadcastMem (i % 4) R12 i ++ vpaddd (20 + i) (20 + i) (i % 4)
+  buf := buf ++ vmovdqu32Load 5 RSP 4 ++ vpaddd 28 28 5
+  for i in [0:3] do buf := buf ++ broadcastMem i R14 i ++ vpaddd (29 + i) (29 + i) i
+  for g in [0:4] do
+    let a := 16 + g * 4; let b := a + 1; let c := a + 2; let d := a + 3
+    buf := buf ++
+      vpunpckldq 0 a b ++ vpunpckhdq 1 a b ++ vpunpckldq 2 c d ++ vpunpckhdq 3 c d ++
+      vpunpcklqdq a 0 2 ++ vpunpckhqdq b 0 2 ++ vpunpcklqdq c 1 3 ++ vpunpckhqdq d 1 3
+  for k in [0:4] do
+    let g0 := 16 + k; let g1 := 20 + k; let g2 := 24 + k; let g3 := 28 + k
+    buf := buf ++
+      vshuff32x4 0 g0 g1 0x44 ++ vshuff32x4 1 g2 g3 0x44 ++
+      vshuff32x4 2 g0 g1 0xEE ++ vshuff32x4 3 g2 g3 0xEE ++
+      vshuff32x4 g0 0 1 0x88 ++ vshuff32x4 g1 0 1 0xDD ++
+      vshuff32x4 g2 2 3 0x88 ++ vshuff32x4 g3 2 3 0xDD
+  buf := buf ++ leaBase RAX RSP 48 ++ vmovdqu32Store 16 RAX 0
+  buf := xorShortBatch buf 17 4
+  buf := buf ++ vpxord 0 0 0
+  for i in [4:12] do buf := buf ++ vmovdqu32Store 0 RSP i
+  buf := buf ++ emitScrubVolatileZmms
+  let useStream := buf.size; buf := buf ++ jmpRel32 0
+  for s in [tiny, bulk, scalar] do
+    buf := patchI32LE buf (s + 2) (Int.ofNat buf.size - Int.ofNat (s + 6))
 
   -- 1. OTK = chacha20_block(key, 0, nonce, &otk64)
   if win64 then
@@ -959,6 +1215,7 @@ private def emitAeadSealFn (win64 : Bool) (fnStart offBlock offXor offInit offUp
   buf := buf ++ callRel32 (Int.ofNat offXor - Int.ofNat (c2 + 5))
 
   -- 3. Poly1305(otk[0..31], aad||pad16 || ct||pad16 || le64(aadLen)||le64(ptLen)) -> tag
+  buf := patchI32LE buf (useStream + 1) (Int.ofNat buf.size - Int.ofNat (useStream + 5))
   buf := buf ++ leaBase RCX RSP 112 ++ leaBase RDX RSP 48
   let c3 := fnStart + buf.size
   buf := buf ++ callRel32 (Int.ofNat offInit - Int.ofNat (c3 + 5))
@@ -997,7 +1254,7 @@ private def emitAeadSealFn (win64 : Bool) (fnStart offBlock offXor offInit offUp
   let ovlLbl := buf.size
   for p in ovlPatches do buf := patchI32LE buf (p + 2) (Int.ofNat ovlLbl - Int.ofNat (p + 6))
   buf := buf ++ movImm32 RAX RC_OVERLAP ++ emitEpilogue frame
-  return (buf, prologLen, frame)
+  return (buf, prologLen, frame, pDispSeal)
 
 private def emitAeadOpenFn (win64 : Bool) (fnStart offBlock offXor offInit offUpd offFin : Nat) : ByteArray × Nat × Nat := Id.run do
   let frame : Nat := 264
@@ -1047,6 +1304,19 @@ private def emitAeadOpenFn (win64 : Bool) (fnStart offBlock offXor offInit offUp
   let okCtOvl := buf.size
   buf := patchI32LE buf (jSkipCtOvl + 2) (Int.ofNat okCtOvl - Int.ofNat (jSkipCtOvl + 6))
   buf := patchI32LE buf (jSameCtPt + 2) (Int.ofNat okCtOvl - Int.ofNat (jSameCtPt + 6))
+
+  -- R3: Reject partial overlap between ptOut ([248], len=[232]) and expectedTag ([240], len=16); exact == allowed!
+  buf := buf ++ load64Base RBP RSP 232 ++ cmpImm64 RBP 0
+  let jSkipTagOvl := buf.size; buf := buf ++ jccRel32 CC_E 0
+  buf := buf ++ load64Base RAX RSP 248 ++ load64Base RCX RSP 240 ++ cmpRR64 RAX RCX
+  let jSamePtTag := buf.size; buf := buf ++ jccRel32 CC_E 0
+  buf := buf ++ movRR64 RDX RAX ++ subRR64 RDX RCX ++ cmpImm64 RDX 16
+  ovlPatches := ovlPatches ++ [buf.size]; buf := buf ++ jccRel32 CC_B 0
+  buf := buf ++ movRR64 RDX RCX ++ subRR64 RDX RAX ++ cmpRR64 RDX RBP
+  ovlPatches := ovlPatches ++ [buf.size]; buf := buf ++ jccRel32 CC_B 0
+  let okTagOvl := buf.size
+  buf := patchI32LE buf (jSkipTagOvl + 2) (Int.ofNat okTagOvl - Int.ofNat (jSkipTagOvl + 6))
+  buf := patchI32LE buf (jSamePtTag + 2) (Int.ofNat okTagOvl - Int.ofNat (jSamePtTag + 6))
 
   -- 1. OTK = chacha20_block(key, 0, nonce, &otk64)
   if win64 then
@@ -1246,8 +1516,9 @@ def buildCertifiedChaCha20Poly1305 (outFileName : String) (targetAbi : String) :
   -- 4. Export: tant_aead_seal
   text := align16 text
   let offSeal := text.size
-  let (bSeal, pSeal, fSeal) := emitAeadSealFn win64 offSeal offBlock offXor offPolyInit offPolyUpd offPolyFin
+  let (bSeal, pSeal, fSeal, pDispSeal) := emitAeadSealFn win64 offSeal offCpu offBlock offXor offPolyInit offPolyUpd offPolyFin
   text := text ++ bSeal
+  cachePatchOffs := cachePatchOffs ++ [pDispSeal]
   let endSeal := text.size
   peFns := peFns ++ [{ name := "tant_aead_seal", codeOffset := offSeal, codeEndOff := endSeal,
                        prologBytes := pSeal, xdataBytes := buildWin64CryptoXdata pSeal fSeal }]
@@ -1286,7 +1557,7 @@ def buildCertifiedChaCha20Poly1305 (outFileName : String) (targetAbi : String) :
       textBytes := pe.textBytes, textSha256 := pe.textSha256,
       insnCount := pe.insnCount, exportNames := pe.exportNames,
       checkedChecks := ["CryptoAllowListAirlock(0_DIV/0_FP/0_Gather/0_XmmYmmZmm6..15)",
-                        "RuntimeCPUID_OSXSAVE_XCR0_CachedFallback",
+                        "RuntimeCPUID_OSXSAVE_XCR0_IFMA_CachedFallback",
                         "Win64_FullUnwindCodes_AllExportedAndInternalFns",
                         "FullVolatileZmmAndGprScrubbing",
                         "Stage4b_EvexAirlock", "Stage4b_RawByteAirlock"] ++ pe.checkedChecks
@@ -1299,8 +1570,8 @@ def buildCertifiedChaCha20Poly1305 (outFileName : String) (targetAbi : String) :
       textBytes := elf.textBytes, textSha256 := elf.textSha256,
       insnCount := elf.insnCount, exportNames := elf.exportNames,
       checkedChecks := ["CryptoAllowListAirlock(0_DIV/0_FP/0_Gather)",
-                        "RuntimeCPUID_OSXSAVE_XCR0_CachedFallback",
-                        "Linux_CET_ENDBR64_And_DF_BIND_NOW",
+                        "RuntimeCPUID_OSXSAVE_XCR0_IFMA_CachedFallback",
+                        "Linux_CET_ENDBR64_GnuProperty_IBT_SHSTK_And_DF_BIND_NOW",
                         "FullVolatileZmmAndGprScrubbing",
                         "Stage4b_EvexAirlock", "Stage4b_RawByteAirlock"] ++ elf.checkedChecks
     }
