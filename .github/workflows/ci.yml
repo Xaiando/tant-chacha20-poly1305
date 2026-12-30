@@ -13,10 +13,10 @@ jobs:
       - uses: actions/checkout@v4
       - name: Verify SHA256SUMS, ELF64 W^X + BIND_NOW, strict GCC -Werror build, and live .so 9-suite audit
         run: |
-          readelf -l -d dist/tant_chacha20_poly1305.so
-          readelf -l dist/tant_chacha20_poly1305.so | grep -q "GNU_STACK.*RW "
-          readelf -d dist/tant_chacha20_poly1305.so | grep -q "BIND_NOW"
-          ! readelf -l dist/tant_chacha20_poly1305.so | grep -q "RWE"
+          readelf -W -l -d dist/tant_chacha20_poly1305.so
+          readelf -W -l dist/tant_chacha20_poly1305.so | grep -q "GNU_STACK.*RW "
+          readelf -W -d dist/tant_chacha20_poly1305.so | grep -q "BIND_NOW"
+          ! readelf -W -l dist/tant_chacha20_poly1305.so | grep -q "RWE"
           bash ./verify.sh
 
   verify-windows:

@@ -1,0 +1,2 @@
+# Preserve exact bytes across Windows, Linux, and macOS checkouts so SHA256SUMS.txt matches bit-for-bit
+* -text
