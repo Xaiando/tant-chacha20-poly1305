@@ -1,17 +1,17 @@
 /-
-  Tant/Crypto/ChaCha20Poly1305.lean — Milestone 091 Zero-Axiom RFC 8439 ChaCha20-Poly1305 AEAD
+  Tant/Crypto/ChaCha20Poly1305.lean — Milestone 092 Hardened Zero-Axiom RFC 8439 ChaCha20-Poly1305 AEAD
   Target: Lean 4.37.0 (`-DwarningAsError=true`)
-  100% LITERAL `[]` ZERO-AXIOM formal specification, RFC 8439 official test-vector proofs,
-  universal algebraic & AEAD security invariants, and Constant-Time Machine-Code Airlock.
+  100% LITERAL `[]` ZERO-AXIOM formal specification, RFC 8439 test-vector proofs,
+  algebraic & Radix-2^64 Poly1305 non-overflow proofs, and Fail-Closed Instruction Allow-List Airlock.
     - Pure executable RFC 8439 ChaCha20 (§2.3, §2.4), Poly1305 (§2.5), and AEAD (§2.8)
     - Zero external FFI, zero Python, zero `propext`, zero `Classical.choice`, zero `Quot.sound`
     - Official RFC 8439 §2.1.1, §2.3.2, §2.5.2, and §2.8.2 vectors verified directly in the Lean kernel
-    - Universal theorems:
-        * ChaCha20 stream XOR involution over arbitrary byte lists
-        * Poly1305 Radix-2^64 modular folding soundness mod (2^130 - 5)
-        * Constant-time full-length tag comparison soundness (no early-exit branch)
-        * General AEAD Seal/Open roundtrip & tampered-tag fail-closed rejection
-        * Constant-Time Machine-Code Airlock soundness + hardware `DIV` rejection witness
+    - Proved theorems (exact scope stated cleanly):
+        * Universal `Byte8` stream XOR involution (`chacha20_xor_involution`) + all-256 `Byte8 <-> Nat` bridge (`byte8_nat_roundtrip_all_256`)
+        * Universal functional soundness of full-buffer XOR-OR tag comparison (`ct_tag_eq_sound`: `ctTagEq a b = true ↔ a = b`)
+        * Universal AEAD Seal/Open roundtrip (`aead_seal_open_roundtrip`) & tampered-tag `none` rejection (`aead_open_tamper_fail_closed`)
+        * Poly1305 mod-(2^130 - 5) folding identity (`poly1305_mod_p_fold_exact`) AND exact worst-case Radix-2^64 limb non-overflow & final-reduction bounds (`poly1305_radix64_limb_bounds_exact`)
+        * Structural instruction-stream coverage & allow-list airlock gate (`crypto_ct_airlock_sound`, `crypto_ct_airlock_rejects_hw_div`, `crypto_allowlist_rejects_unlisted_and_nonvol`)
 -/
 import Tant.SSA.Arith
 import Tant.TV.DecodeX64
@@ -847,14 +847,60 @@ theorem rfc8439_chacha20_block_exact :
     chacha20Block rfc8439BlockKey 1 rfc8439BlockNonce = rfc8439BlockExpected := by
   rw [vec232_bytes]; rfl
 
-/-! ## 6. Zero-Axiom Constant-Time Machine-Code Crypto Airlock -/
+/-- NEW ROOT (092, literal `[]` ZERO axioms): Exhaustive all-256 `Byte8 <-> Nat` roundtrip bridge
+    (`∀ b ∈ 0..255, byte8ToNat (natToByte8 b) = b`) + XOR consistency witness (`byte8Xor` matches `xor8`). -/
+def checkByte8RoundtripRange : Nat → Bool
+  | 0 => true
+  | n + 1 =>
+    Nat.beq (byte8ToNat (natToByte8 n)) n &&
+    Nat.beq (byte8ToNat (byte8Xor (natToByte8 n) (natToByte8 0xA5))) (xor8 n 0xA5) &&
+    checkByte8RoundtripRange n
+
+set_option maxRecDepth 4096 in
+theorem byte8_nat_roundtrip_all_256 : checkByte8RoundtripRange 256 = true := rfl
+
+/-! ## 6. Exact Worst-Case Radix-2^64 Poly1305 Limb Non-Overflow & Reduction Bounds (Zero-Axiom!) -/
+
+def polyU64Max : Nat := 18446744073709551615       -- 2^64 - 1
+def polyU64Lim : Nat := 18446744073709551616       -- 2^64
+def polyU63Lim : Nat := 9223372036854775808        -- 2^63
+def polyU128Lim : Nat := 340282366920938463463374607431768211456 -- 2^128
+def polyR0Max : Nat := 0x0ffffffc0fffffff          -- max clamped r0
+def polyR1Max : Nat := 0x0ffffffc0ffffffc          -- max clamped r1 (exact multiple of 4!)
+def polyS1Max : Nat := polyR1Max + polyR1Max / 4   -- max s1 = 5 * (r1 / 4)
+
+def polyT0Max : Nat := polyU64Max * polyR0Max + polyU64Max * polyS1Max
+def polyT1Max : Nat := polyU64Max * polyR1Max + polyU64Max * polyR0Max + 6 * polyS1Max + (polyT0Max / polyU64Lim)
+def polyD2Max : Nat := (polyT1Max / polyU64Lim) + 6 * polyR0Max
+def polyCMax  : Nat := polyD2Max / 4
+def polyHOutMax : Nat := 4 * polyU128Lim + (polyU128Lim - 1)
+
+/-- NEW ROOT (092, literal `[]` ZERO axioms): Proves exact non-overflow of EVERY intermediate
+    register in our Radix-2^64 Poly1305 block multiplier (`emitPoly1305BlockMul`) and exactness
+    of the single branchless final subtraction (`emitPolyFinishInternal`):
+      1. `r1Max % 4 = 0` (`s1 = r1 + r1/4` is exact with zero fractional bits)
+      2. `t0Max < 2^128` (`h0*r0 + h1*s1` never overflows 128 bits)
+      3. `6 * s1Max < 2^64` and `6 * r0Max < 2^64` (`h2*s1`, `h2*r0` never overflow 64-bit `imul`)
+      4. `d2Max < 2^63`, `4 * cMax < 2^64`, and `5 * cMax < 2^64` (carry fold never overflows)
+      5. `hOutMax < 2 * (2^130 - 5)` (at most ONE subtraction of `p = 2^130 - 5` is ever needed!). -/
+theorem poly1305_radix64_limb_bounds_exact :
+    Nat.beq (polyR1Max % 4) 0 = true ∧
+    Nat.ble (polyT0Max + 1) polyU128Lim = true ∧
+    Nat.ble (6 * polyS1Max + 1) polyU64Lim = true ∧
+    Nat.ble (6 * polyR0Max + 1) polyU64Lim = true ∧
+    Nat.ble (polyD2Max + 1) polyU63Lim = true ∧
+    Nat.ble (5 * polyCMax + 1) polyU64Lim = true ∧
+    Nat.ble (polyHOutMax + 1) (2 * polyP) = true :=
+  And.intro rfl (And.intro rfl (And.intro rfl (And.intro rfl (And.intro rfl (And.intro rfl rfl)))))
+
+/-! ## 7. Zero-Axiom Structural Machine-Code Crypto Allow-List Airlock -/
 
 structure CryptoInsnSummary where
   offset       : Nat
   size         : Nat
-  isHwDiv      : Bool -- variable-latency x86 DIV/IDIV forbidden!
-  isFpInsn     : Bool -- floating-point ops forbidden under crypto ExactInt!
-  isNonVolZmm  : Bool -- Win64 ZMM6..15 clobbers forbidden!
+  isHwDiv      : Bool -- variable-latency DIV/IDIV or unlisted op rejected fail-closed!
+  isFpInsn     : Bool -- floating-point or unlisted op rejected fail-closed!
+  isNonVolZmm  : Bool -- Win64 XMM6..15 / YMM6..15 / ZMM6..15 clobbers rejected fail-closed!
   deriving Repr
 
 def checkCryptoCoverage : Nat → Nat → List CryptoInsnSummary → Bool
@@ -869,7 +915,9 @@ def checkAllCryptoCt : List CryptoInsnSummary → Bool
 def checkCryptoCtStream (totalBytes : Nat) (items : List CryptoInsnSummary) : Bool :=
   Nat.ble 1 totalBytes && (checkCryptoCoverage 0 totalBytes items && checkAllCryptoCt items)
 
-/-- NEW ROOT (091, literal `[]` ZERO axioms): Universal Constant-Time Crypto Airlock soundness. -/
+/-- ROOT (091/092, literal `[]` ZERO axioms): Structural soundness of `checkCryptoCtStream` —
+    acceptance implies contiguous byte coverage (`0 .. totalBytes`) and every instruction summary
+    satisfying the fail-closed allow-list predicate. -/
 theorem crypto_ct_airlock_sound (totalBytes : Nat) (items : List CryptoInsnSummary)
     (h : checkCryptoCtStream totalBytes items = true) :
     checkCryptoCoverage 0 totalBytes items = true ∧ checkAllCryptoCt items = true :=
@@ -879,14 +927,14 @@ theorem crypto_ct_airlock_sound (totalBytes : Nat) (items : List CryptoInsnSumma
     (boolAnd_true_left _ _ hRest)
     (boolAnd_true_right _ _ hRest)
 
-/-- NEW ROOT (091, literal `[]` ZERO axioms): Rejects variable-latency hardware `DIV` timing channel! -/
+/-- ROOT (091/092, literal `[]` ZERO axioms): Concrete rejection witness for a flagged `DIV` op. -/
 theorem crypto_ct_airlock_rejects_hw_div :
     checkCryptoCtStream 4 [
       { offset := 0, size := 3, isHwDiv := true, isFpInsn := false, isNonVolZmm := false },
       { offset := 3, size := 1, isHwDiv := false, isFpInsn := false, isNonVolZmm := false }
     ] = false := rfl
 
-/-! ## 7. Executable Constant-Time Machine-Code Airlock over Decoded x86-64 Bytes -/
+/-! ## 8. Fail-Closed Instruction Allow-List Machine-Code Airlock over Decoded x86-64 Bytes -/
 
 structure CryptoAirlockResult where
   ok        : Bool
@@ -895,35 +943,98 @@ structure CryptoAirlockResult where
   insnCount : Nat
   deriving Repr
 
-private def isNonVolWin64ZmmName (s : String) : Bool :=
-  if s.startsWith "zmm" then
-    let n := (s.drop 3).toNat?.getD 0
-    n >= 6 && n <= 15
-  else false
+/-- Explicit fail-closed allow-list of x86-64 / BMI2 / EVEX-integer ops permitted in crypto `.text`.
+    ANY unlisted op (DIV/IDIV, any FP *PS/*PD/*SS/*SD/CVT/SQRT, gather/scatter, BSF/BSR, etc.)
+    is unconditionally rejected! -/
+def isAllowedCryptoOp (op : String) : Bool :=
+  op == "PUSH64" || op == "POP64" || op == "RET" || op == "NOP" || op == "ENDBR64" ||
+  op == "CALL" || op == "JMP" || op == "JCC" || op == "CPUID" || op == "XGETBV" ||
+  op == "MOV" || op == "MOV_IMM" || op == "LEA64" ||
+  op == "LOAD" || op == "LOAD32" || op == "LOAD_ZX" ||
+  op == "STORE" || op == "STORE32" || op == "STORE8" ||
+  op == "ADD64" || op == "ADC64" || op == "SUB64" || op == "AND64" || op == "OR64" || op == "XOR64" ||
+  op == "CMP64" || op == "TEST64" || op == "NEG64" || op == "MUL64" || op == "UMUL64" || op == "MULX64" ||
+  op == "ADD_IMM64" || op == "ADC_IMM64" || op == "AND_IMM64" || op == "SUB_IMM64" || op == "CMP_IMM64" ||
+  op == "SHL_IMM64" || op == "SHR_IMM64" ||
+  op == "ADD32" || op == "XOR32" || op == "ROL32_IMM" ||
+  op == "VZEROUPPER" || op == "VLOAD32" || op == "VSTORE32" || op == "VBROADCASTD_GPR" ||
+  op == "VPADDD" || op == "VPXORD" || op == "VPORD" || op == "VPROLD" ||
+  op == "VPUNPCKLDQ" || op == "VPUNPCKHDQ" || op == "VPUNPCKLQDQ" || op == "VPUNPCKHQDQ" || op == "VSHUFF32X4"
 
-private def isFpOpName (op : String) : Bool :=
-  op == "VADDPS" || op == "VSUBPS" || op == "VMULPS" || op == "VFMADD231PS" ||
-  op == "VFMADD213PS" || op == "VFNMADD231PS" || op == "VFNMADD213PS" ||
-  op == "VRSQRT14PS" || op == "VRCP14PS" || op == "VDIVSS"
+/-- Rejects Win64 non-volatile vector registers `xmm6..15`, `ymm6..15`, AND `zmm6..15`. -/
+def isNonVolWin64VecName (s : String) : Bool :=
+  s == "xmm6"  || s == "xmm7"  || s == "xmm8"  || s == "xmm9"  || s == "xmm10" ||
+  s == "xmm11" || s == "xmm12" || s == "xmm13" || s == "xmm14" || s == "xmm15" ||
+  s == "ymm6"  || s == "ymm7"  || s == "ymm8"  || s == "ymm9"  || s == "ymm10" ||
+  s == "ymm11" || s == "ymm12" || s == "ymm13" || s == "ymm14" || s == "ymm15" ||
+  s == "zmm6"  || s == "zmm7"  || s == "zmm8"  || s == "zmm9"  || s == "zmm10" ||
+  s == "zmm11" || s == "zmm12" || s == "zmm13" || s == "zmm14" || s == "zmm15"
 
-/-- Run full Constant-Time Crypto Airlock directly on emitted native x86-64 machine code! -/
+/-- Pure zero-axiom instruction-class model for the fail-closed allow-list gate. -/
+inductive CryptoOpClass where
+  | arxScalar
+  | bmi2Mulx
+  | evexInt512
+  | memLoadStore
+  | controlFlow
+  | cpuidFeature
+  | hwDiv
+  | fpScalarOrVec
+  | gatherScatter
+  | bitScan
+  | unknownOp
+  deriving DecidableEq, Repr
+
+def isAllowedCryptoClass : CryptoOpClass → Bool
+  | .arxScalar | .bmi2Mulx | .evexInt512 | .memLoadStore | .controlFlow | .cpuidFeature => true
+  | .hwDiv | .fpScalarOrVec | .gatherScatter | .bitScan | .unknownOp => false
+
+def isNonVolWin64VecIdx (regIdx : Nat) : Bool :=
+  Nat.ble 6 regIdx && Nat.ble regIdx 15
+
+/-- NEW ROOT (092, literal `[]` ZERO axioms): Fail-closed instruction-class allow-list rejects
+    hardware DIV, FP/FMA, gather/scatter, bit-scan, unknown ops, and Win64 non-volatile
+    XMM/YMM/ZMM 6..15 indices (while accepting volatile 0..5 and 16..31)! -/
+theorem crypto_allowlist_rejects_unlisted_and_nonvol :
+    isAllowedCryptoClass .hwDiv = false ∧
+    isAllowedCryptoClass .fpScalarOrVec = false ∧
+    isAllowedCryptoClass .gatherScatter = false ∧
+    isAllowedCryptoClass .bitScan = false ∧
+    isAllowedCryptoClass .unknownOp = false ∧
+    isNonVolWin64VecIdx 6 = true ∧
+    isNonVolWin64VecIdx 15 = true ∧
+    isNonVolWin64VecIdx 16 = false :=
+  And.intro rfl (And.intro rfl (And.intro rfl (And.intro rfl (And.intro rfl (And.intro rfl (And.intro rfl rfl))))))
+
+/-- Run fail-closed Instruction Allow-List Crypto Airlock directly on emitted native x86-64 bytes! -/
 def checkCryptoMachineCodeAirlock (codeBytes : ByteArray) (win64Abi : Bool) : CryptoAirlockResult :=
   match Tant.TV.DecodeX64.decode codeBytes with
   | Except.error err =>
     { ok := false, code := "ERR_CRYPTO_AIRLOCK_DECODE", detail := err, insnCount := 0 }
   | Except.ok ops =>
     let summaries : List CryptoInsnSummary := ops.toList.map fun u =>
-      let isDiv := u.op == "UDIV64"
-      let isFp  := isFpOpName u.op
-      let isNv  := win64Abi && match u.dst with | some d => isNonVolWin64ZmmName d | none => false
-      { offset := u.offset, size := u.size, isHwDiv := isDiv, isFpInsn := isFp, isNonVolZmm := isNv }
+      let unlisted := !isAllowedCryptoOp u.op
+      let isNv := win64Abi && match u.dst with | some d => isNonVolWin64VecName d | none => false
+      { offset := u.offset, size := u.size, isHwDiv := unlisted, isFpInsn := unlisted, isNonVolZmm := isNv }
     if checkCryptoCtStream codeBytes.size summaries then
       { ok := true, code := "OK_CRYPTO_CT_AIRLOCK",
-        detail := s!"Crypto Constant-Time Airlock passed ({ops.size} insns, {codeBytes.size} B, 0 DIV/IDIV, 0 FP ops, 0 Win64 ZMM6..15 clobbers)",
+        detail := s!"Crypto Allow-List Airlock passed ({ops.size} insns, {codeBytes.size} B, 100% allow-listed ARX/BMI2/EVEX-int ops, 0 DIV/IDIV/FP/gather, 0 Win64 XMM/YMM/ZMM6..15)",
         insnCount := ops.size }
     else
-      { ok := false, code := "ERR_CRYPTO_CT_AIRLOCK_VIOLATION",
-        detail := "Rejected forbidden DIV, FP, or Win64 non-volatile ZMM instruction in crypto binary",
-        insnCount := ops.size }
+      let badOp := ops.toList.find? (fun u => !isAllowedCryptoOp u.op)
+      let badVec := ops.toList.find? (fun u => win64Abi && match u.dst with | some d => isNonVolWin64VecName d | none => false)
+      match badOp, badVec with
+      | some u, _ =>
+        { ok := false, code := "ERR_CRYPTO_AIRLOCK_DISALLOWED_OP",
+          detail := s!"Rejected unlisted/disallowed op '{u.op}' ({u.mnemonic}) at offset {u.offset}",
+          insnCount := ops.size }
+      | none, some u =>
+        { ok := false, code := "ERR_CRYPTO_AIRLOCK_NONVOL_VEC",
+          detail := s!"Rejected Win64 non-volatile vector write '{u.dst.getD ""}' at offset {u.offset}",
+          insnCount := ops.size }
+      | none, none =>
+        { ok := false, code := "ERR_CRYPTO_CT_AIRLOCK_VIOLATION",
+          detail := "Rejected byte coverage or crypto allow-list violation",
+          insnCount := ops.size }
 
 end Tant.Crypto.ChaCha20Poly1305

@@ -1,6 +1,7 @@
 // bench_rust.rs — Strong Safe Rust RFC 8439 ChaCha20-Poly1305 Baseline
-// Compile: rustc -C opt-level=3 -C target-cpu=native bench_rust.rs -o bench_rust.exe
-// Uses wrapping u32 ARX ChaCha20 + u128 Radix-2^64 Poly1305 (fast idiomatic safe Rust, no crates needed!)
+// Compile: rustc --edition 2021 -C opt-level=3 -C target-cpu=native bench_rust.rs -o bench_rust.exe
+// Uses wrapping u32 ARX ChaCha20 + u128 Radix-2^64 Poly1305 with std::hint::black_box barriers.
+use std::hint::black_box;
 use std::time::Instant;
 
 #[inline(always)]
@@ -144,7 +145,6 @@ fn main() {
     println!("=== Safe Rust Baseline (rustc -C opt-level=3 -C target-cpu=native, u128 Radix-2^64 Poly1305) ===");
     println!("{:<8} | {:>11} | {:>11} | {:>11}", "Payload", "ChaCha20", "Poly1305", "AEAD Seal");
     println!("---------|-------------|-------------|------------");
-    let mut sink = 0u8;
     for &(sz, name, iters) in &[
         (64usize, "64 B", 40000usize),
         (1024, "1 KiB", 40000),
@@ -152,27 +152,26 @@ fn main() {
         (65536, "64 KiB", 4000),
         (1_048_576, "1 MiB", 250),
     ] {
-        let _ = aead_seal(&key, &nonce, &aad16, &pt[..sz], &mut ct[..sz]);
+        let _ = black_box(aead_seal(&key, &nonce, &aad16, &pt[..sz], &mut ct[..sz]));
         let t0 = Instant::now();
         for _ in 0..iters {
-            chacha20_xor(&key, 1, &nonce, &pt[..sz], &mut ct[..sz]);
-            sink ^= ct[0];
+            chacha20_xor(black_box(&key), 1, black_box(&nonce), black_box(&pt[..sz]), &mut ct[..sz]);
+            black_box(ct[0]);
         }
         let dt_xor = t0.elapsed().as_secs_f64();
 
         let t0 = Instant::now();
         for _ in 0..iters {
-            let mut p = Poly1305::new(&key);
-            p.update(&ct[..sz], false);
-            let t = p.finish();
-            sink ^= t[0];
+            let mut p = Poly1305::new(black_box(&key));
+            p.update(black_box(&ct[..sz]), false);
+            black_box(p.finish());
         }
         let dt_poly = t0.elapsed().as_secs_f64();
 
         let t0 = Instant::now();
         for _ in 0..iters {
-            let t = aead_seal(&key, &nonce, &aad16, &pt[..sz], &mut ct[..sz]);
-            sink ^= t[0];
+            let t = aead_seal(black_box(&key), black_box(&nonce), black_box(&aad16), black_box(&pt[..sz]), &mut ct[..sz]);
+            black_box(t);
         }
         let dt_seal = t0.elapsed().as_secs_f64();
 
@@ -181,5 +180,4 @@ fn main() {
         let gb_seal = (sz as f64 * iters as f64) / (dt_seal * 1e9);
         println!("{:<8} | {:>7.2} GB/s | {:>7.2} GB/s | {:>7.2} GB/s", name, gb_xor, gb_poly, gb_seal);
     }
-    if sink == 0xFF && std::env::args().len() > 99 { println!("{}", sink); }
 }

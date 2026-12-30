@@ -1,11 +1,15 @@
 // kernels/chacha20_poly1305.tnt — RFC 8439 ChaCha20-Poly1305 Authenticated Encryption (AEAD)
 // Compiled directly by tantc.exe to standalone native Win64 PE32+ .dll & Linux ELF64 .so
 // Zero LLVM, zero MSVC/GCC, zero Python hashlib, zero Windows bcrypt.dll, zero external libs.
-// Constant-time verified by Tant Crypto Airlock (0 DIV/IDIV, 0 S-box tables, 0 Win64 ZMM6..15 clobbers).
+// Checked by Tant Fail-Closed Crypto Airlock (allow-listed integer/ARX/EVEX-int/BMI2/control-flow
+// ops only; 0 DIV/IDIV, 0 FP, 0 GATHER, 0 Win64 XMM/YMM/ZMM6..15 clobbers).
 
 module chacha20_poly1305;
 profile crypto;
 fp_contract ExactInt;
+
+// Runtime CPUID + OSXSAVE + XGETBV(0) feature probe (bit0 = BMI2, bit1 = AVX512F OS-enabled)
+pub fn tant_cpu_features() -> u64;
 
 // RFC 8439 §2.3: ChaCha20 64-byte block function (20 rounds, ARX constant-time)
 pub fn tant_chacha20_block(

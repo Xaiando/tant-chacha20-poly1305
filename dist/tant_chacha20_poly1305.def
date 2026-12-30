@@ -1,0 +1,8 @@
+LIBRARY tant_chacha20_poly1305.dll
+EXPORTS
+    tant_aead_open
+    tant_aead_seal
+    tant_chacha20_block
+    tant_chacha20_xor
+    tant_cpu_features
+    tant_poly1305_mac

@@ -1,0 +1,10 @@
+{
+    "permitted_axioms":  [
+
+                         ],
+    "num_threads":  1,
+    "nat_extension":  true,
+    "unpermitted_axiom_hard_error":  true,
+    "string_extension":  true,
+    "export_file_path":  "receipt/tant_092_chacha20_poly1305_14roots.ndjson"
+}

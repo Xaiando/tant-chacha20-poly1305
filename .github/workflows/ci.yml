@@ -1,0 +1,35 @@
+name: Verify Native Crypto Artifacts (Windows + Linux)
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  verify-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify SHA256SUMS, ELF64 W^X + BIND_NOW, strict GCC -Werror build, and live .so 9-suite audit
+        run: |
+          readelf -l -d dist/tant_chacha20_poly1305.so
+          readelf -l dist/tant_chacha20_poly1305.so | grep -q "GNU_STACK.*RW "
+          readelf -d dist/tant_chacha20_poly1305.so | grep -q "BIND_NOW"
+          ! readelf -l dist/tant_chacha20_poly1305.so | grep -q "RWE"
+          bash ./verify.sh
+
+  verify-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify SHA256SUMS and live Win64 DLL 9-suite audit (including RtlVirtualUnwind + ZMM==0)
+        shell: pwsh
+        run: |
+          .\verify.ps1
+      - name: Rebuild CLI cleanly from source with MSVC /W4 /WX
+        shell: cmd
+        run: |
+          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat"
+          cl /nologo /O2 /W4 /WX /MT /Iinclude src\tant_aead_cli.c /Fe:tant_aead_cli_ci.exe
+          .\tant_aead_cli_ci.exe --lib dist\tant_chacha20_poly1305.dll --verify --tamper-demo
